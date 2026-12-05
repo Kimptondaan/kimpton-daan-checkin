@@ -19,10 +19,16 @@ test('sync versions are topic-keyed, server-only, independently monotonic, and n
   assert.doesNotMatch(sql, /(?:delete\s+from|truncate\s+)public\.attendance_sync_versions/i)
 })
 
-test('Broadcast payload is private and contains only scope and a numeric-string version', () => {
+test('Realtime publishes only the scope/version table and the version helper performs no Broadcast send', () => {
   const publisher = functionBody('attendance_sync_publish')
-  assert.match(publisher, /jsonb_build_object\('scope',\s*p_scope,\s*'version',\s*next_version::text\)\s*,\s*'changed'\s*,\s*p_topic\s*,\s*true/i)
-  assert.match(publisher, /exception when others then[\s\S]*?Broadcast failed/i)
+  assert.match(publisher, /insert into public\.attendance_sync_versions[\s\S]*on conflict \(topic\) do update set/i)
+  assert.doesNotMatch(publisher, /realtime\.send|attendance_records|employee_no|full_name|client_ip/i)
+  const versionTable = sql.match(/create table if not exists public\.attendance_sync_versions\s*\([\s\S]*?\n\);/i)?.[0]
+  assert.ok(versionTable)
+  assert.doesNotMatch(versionTable, /employee_no|full_name|attendance_records|punched_at|client_ip/i)
+  assert.doesNotMatch(versionTable, /updated_at|created_at|timestamp|timestamptz/i)
+  assert.match(sql, /alter publication supabase_realtime add table public\.attendance_sync_versions/i)
+  assert.doesNotMatch(sql, /(?:alter table|create policy|drop policy|revoke|grant)\s+(?:table\s+)?realtime\.messages/i)
 })
 
 test('state RPC rechecks service role and active profile, returning the approved shape', () => {
@@ -39,28 +45,22 @@ test('state RPC rechecks service role and active profile, returning the approved
   assert.match(state, /actor\.role = 'manager' and actor\.department_id is not null/i)
 })
 
-test('Realtime read policy is broadcast-only, validates the active profile and fails closed by exact topic', () => {
-  const policyStart = sql.indexOf('create policy "Active profiles can read scoped attendance sync broadcasts"')
+test('Realtime SELECT is RLS-filtered by active profile scope and clients cannot write versions', () => {
+  assert.match(sql, /grant select on public\.attendance_sync_versions to authenticated;/i)
+  assert.match(sql, /revoke all on public\.attendance_sync_versions from public, anon, authenticated, service_role;/i)
+  const policyStart = sql.indexOf('create policy "Active profiles can read authorized attendance sync versions"')
   assert.notEqual(policyStart, -1)
   const policyEnd = sql.indexOf(');', policyStart) + 2
   const policy = sql.slice(policyStart, policyEnd)
-  assert.match(policy, /for select\s+to authenticated/i)
-  assert.match(policy, /extension = 'broadcast'/i)
+  assert.match(policy, /on public\.attendance_sync_versions\s+for select\s+to authenticated/i)
   assert.match(policy, /public\.current_profile\(\) actor/i)
   assert.match(policy, /actor\.is_active = true/i)
-  assert.match(policy, /attendance:all.*actor\.role in \('admin', 'hr', 'it'\)/is)
-  assert.match(policy, /attendance:department:.*actor\.department_id::text/is)
+  assert.match(policy, /topic = 'attendance:all'.*actor\.role in \('admin', 'hr', 'it'\)/is)
+  assert.match(policy, /topic = 'attendance:department:'.*actor\.department_id::text/is)
+  assert.match(policy, /topic = 'attendance:user:'.*actor\.id::text/is)
   assert.match(policy, /else false/i)
-  const fenceStart = sql.indexOf('create policy "Attendance sync scope cannot be widened"')
-  assert.notEqual(fenceStart, -1)
-  const fenceEnd = sql.indexOf(');', fenceStart) + 2
-  const fence = sql.slice(fenceStart, fenceEnd)
-  assert.match(fence, /as restrictive\s+for select/i)
-  assert.match(fence, /realtime\.topic\(\) not like 'attendance:%'/i)
-  assert.match(fence, /actor\.is_active = true/i)
-  assert.match(fence, /else false/i)
-  assert.match(sql, /revoke insert on table realtime\.messages from public, anon, authenticated;/i)
-  assert.doesNotMatch(sql, /create policy[\s\S]{0,400}for insert[\s\S]{0,400}on realtime\.messages/i)
+  assert.match(sql, /for select\s+to authenticated/i)
+  assert.doesNotMatch(sql, /create policy[\s\S]{0,400}for insert[\s\S]{0,400}on public\.attendance_sync_versions/i)
 })
 
 test('triggers invalidate only relevant scopes and profile scope changes bump metadata plus attendance', () => {

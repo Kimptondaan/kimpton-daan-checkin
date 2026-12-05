@@ -73,8 +73,10 @@
 
 正式架構維持 React / Netlify Functions / Supabase Auth 與 PostgreSQL。取消15秒完整歷史輪詢。每次登入與5分鐘前景補同步只載入授權目錄、公告、網路狀態、今天範圍內出勤與本人最近紀錄；完整出勤歷史在查詢／匯出頁按需讀取。Admin原有完整控制與下載權限保留，HR/IT看授權全公司範圍、部門主管固定自己的部門，一般員工只看與下载本人。
 
-新增server-only `attendance_sync_state` RPC，依經重新驗證的profiles角色回傳分區版本與私有Realtime通知topic；不相信前端聲稱的角色或topic。新增版本資料表與交易內triggers，為員工／部門／全域資料更新各自版本。Realtime私有Broadcast只含scope类别／版本，不含姓名、員編、IP、打卡紀錄或日期時間；事件只提示向Netlify取得授權後的變更區塊，不把原始出勤row送往前端。沒有任何變更則只回傳版本與確認時間；profile/部門scope改變必須清空舊資料並重新載入，防止角色降權後殘留跨部門快照。
+新增server-only `attendance_sync_state` RPC，依重新驗證的profiles角色回傳分區版本與授權topic；不相信前端聲稱的角色或topic。新增版本資料表與交易內triggers，為員工／部門／全域資料更新各自版本；純 metadata 更新不查出勤資料。沒有任何變更則只回傳版本與確認時間；profile/部門scope改變必須清空舊資料並重新載入，防止角色降權後殘留跨部門快照。
 
 本人打卡以Netlify確認寫入成功為準，回覆剛儲存的可信紀錄後當下更新本人裝置；顯示明確成功訊息並保留同班別再刷。後續同步失败必须显示「已儲存至雲端，不需要重刷」，不回報寫入失敗。網路恢復、分頁切回與Realtime重新連線立即補同步，背景頁不定時讀取，前景每5分鐘完整核對；失連顯示最後成功同步時間。事件短時間合併，登入／登出／切換帳號用generation與UUID避免舊請求套回新帳號。
 
-新增 `netlify/lib/sync-api.mjs` 集中版本、限定日期讀取與map；`supabase/migrations/006_event_sync.sql` 增補版本與通知，不覆蓋既有出勤／員工／密碼／網路。`src/lib/cloudSync.ts` 負責具型別協定與Realtime排程；查詢／匯出保留TXT的台北時間、員編補10位、F1/F2，下載前以最新授權資料而非快照產生。未套用遠端006前，不宣稱事件同步或240點已生效；實際點數仍需完整帳期驗證。
+Supabase Realtime 改以 `public.attendance_sync_versions` 的 Postgres Changes 傳送 scope／版本計數，表格 RLS 只允許啟用帳號讀取本人、部門或全域授權 topic；不含姓名、員編、IP、打卡紀錄或日期時間，收到變更後仍由 Netlify 重新驗證並讀取授權 patch。profile/部門 scope 改變必須清空舊資料並重新載入，避免降權後殘留跨部門快照。
+
+新增 `netlify/lib/sync-api.mjs` 集中版本、限定日期讀取與map；`supabase/migrations/006_event_sync.sql` 增補版本表、RLS、publication 與資料異動 triggers，不覆蓋既有出勤／員工／密碼／網路。`src/lib/cloudSync.ts` 負責具型別協定與Realtime排程；查詢／匯出保留TXT的台北時間、員編補10位、F1/F2，下載前以最新授權資料而非快照產生。正式唯讀檢查發現 `realtime.messages` 由 Supabase 管理角色持有，SQL Editor 的 `postgres` 無權建立 private Broadcast policies；原 migration 已交易回滾。修正版不再觸碰該 managed table，改用由 `postgres` 擁有的 `supabase_realtime` publication。未套用修正版前，不宣稱事件同步或240點已生效；實際點數仍需完整帳期驗證。

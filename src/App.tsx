@@ -293,8 +293,8 @@ function App() {
   useEffect(() => {
     if (!session?.employee || !supabase) return
     let alive = true
-    const connected = new Set<string>()
     const topics = JSON.parse(channelsKey) as string[]
+    const authorizedTopics = new Set(topics)
     const refresh = async (force: boolean) => {
       try {
         const snapshot = await refreshSnapshot(force)
@@ -320,23 +320,29 @@ function App() {
       clearInterval: timer => window.clearInterval(timer as number),
     })
     setSyncStatus(realtimeAvailable ? '通知連線建立中' : '通知尚未啟用；每5分鐘核對，切回頁面立即更新')
-    const channels = realtimeAvailable ? topics.map(topic => supabase!.channel(topic, { config: { private: true } })
-      .on('broadcast', { event: 'changed' }, () => schedule.changed())
+    const channel = realtimeAvailable && topics.length > 0
+      ? supabase!.channel(`attendance-sync-versions:${session.employee.id}`)
+      .on('postgres_changes', {
+        event: '*', schema: 'public', table: 'attendance_sync_versions',
+      }, payload => {
+        const row = payload.eventType === 'DELETE' ? payload.old : payload.new
+        const topic = row && typeof row.topic === 'string' ? row.topic : null
+        if (topic && authorizedTopics.has(topic)) schedule.changed()
+      })
       .subscribe(status => {
         if (!alive) return
         if (status === 'SUBSCRIBED') {
-          connected.add(topic)
-          setSyncStatus(connected.size === topics.length ? '變更通知已連線；每5分鐘補同步' : '部分通知連線建立中')
+          setSyncStatus('變更通知已連線；每5分鐘補同步')
           schedule.reconnected()
         } else {
-          connected.delete(topic)
           setSyncStatus('變更通知中斷；每5分鐘核對，切回頁面立即更新')
         }
-      })) : []
+      })
+      : null
     return () => {
       alive = false
       schedule.stop()
-      for (const channel of channels) void supabase?.removeChannel(channel)
+      if (channel) void supabase?.removeChannel(channel)
     }
   }, [session?.employee?.id, channelsKey, realtimeAvailable])
 

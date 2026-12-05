@@ -19,6 +19,7 @@ const versions = (metadata = 'm1', attendance = 'a1', network = 'n1', announceme
 const profileFor = (role = 'admin', id = ids.admin, department_id = null) => ({
   id, role, department_id, employee_no: 'A100', full_name: 'Test Actor', job_title: 'Analyst', is_active: true,
 })
+const profileStateScope = (profile) => `${profile.role}:${profile.department_id?.toLowerCase() ?? 'none'}:${profile.id.toLowerCase()}`
 const profileRows = [
   { id: ids.admin, employee_no: 'A100', full_name: 'Test Actor', department_id: ids.deptA, job_title: 'Analyst', role: 'admin', is_active: true },
   { id: ids.hr, employee_no: 'H100', full_name: 'HR Person', department_id: ids.deptA, job_title: 'HR', role: 'hr', is_active: true },
@@ -142,7 +143,7 @@ test('punch readback returns the database timestamp only for the inserted row ow
 
 test('sync.read scopes its cursor and returns an empty patch without domain queries when versions match', async () => {
   const profile = profileFor('admin')
-  const current = state(`admin:${profile.id}`)
+  const current = state(profileStateScope(profile))
   const db = fakeDb({ states: [current] })
   const result = await handleSyncRead(db, profile, { cursor: { scope: current.scope, versions: current.versions } }, { now: fixedNow })
   assert.deepEqual(result.patch, {})
@@ -155,7 +156,7 @@ test('sync.read scopes its cursor and returns an empty patch without domain quer
 
 test('a changed server scope replaces every bootstrap domain, even when version strings match', async () => {
   const profile = profileFor('admin')
-  const current = state(`admin:${profile.id}`)
+  const current = state(profileStateScope(profile))
   const db = fakeDb({ states: [current] })
   const result = await handleSyncRead(db, profile, { cursor: { scope: 'employee:previous-account', versions: current.versions } }, { now: fixedNow })
   for (const key of ['employees', 'departments', 'records', 'network', 'announcement']) assert.ok(Object.hasOwn(result.patch, key), key)
@@ -163,10 +164,49 @@ test('a changed server scope replaces every bootstrap domain, even when version 
   assert.deepEqual(result.patch.network.allowedIps, ['10.0.0.0/8'])
 })
 
+test('sync.read fails closed when the database scope no longer matches the authenticated profile', async () => {
+  const scenarios = [
+    { profile: profileFor('admin'), currentScope: `employee:${ids.deptB}:${ids.admin}` },
+    { profile: profileFor('admin', ids.admin, ids.deptA), currentScope: `employee:${ids.deptA}:${ids.admin}` },
+    { profile: profileFor('manager', ids.manager, ids.deptA), currentScope: `manager:${ids.deptB}:${ids.manager}` },
+  ]
+  for (const { profile, currentScope } of scenarios) {
+    const db = fakeDb({ states: [state(currentScope)] })
+    await assert.rejects(
+      handleSyncRead(db, profile, { cursor: null }, { now: fixedNow }),
+      (error) => error.status === 403,
+    )
+    assert.equal(db.queryCalls.length, 0, 'no domain query runs under the stale role or department')
+    assert.equal(db.rpcCalls.length, 1)
+  }
+})
+
+test('sync.read returns forbidden when the RPC confirms the profile is no longer active', async () => {
+  const resolvedErrorDb = fakeDb({ rpcError: { code: '42501' } })
+  const rejectedPromiseDb = fakeDb()
+  rejectedPromiseDb.rpc = async () => { throw Object.assign(new Error('Inactive profile'), { code: '42501' }) }
+  for (const db of [resolvedErrorDb, rejectedPromiseDb]) {
+    await assert.rejects(
+      handleSyncRead(db, profileFor('admin'), { cursor: null }, { now: fixedNow }),
+      (error) => error.status === 403,
+    )
+    assert.equal(db.queryCalls.length, 0)
+  }
+})
+
+test('sync.read does not use the missing-RPC fallback for an unexpected RPC payload', async () => {
+  const db = fakeDb({ states: [{ ready: false }] })
+  await assert.rejects(
+    handleSyncRead(db, profileFor('admin'), { cursor: null }, { now: fixedNow }),
+    (error) => error.status === 503,
+  )
+  assert.equal(db.queryCalls.length, 0)
+})
+
 test('metadata-only invalidation reloads directory but neither attendance nor announcement', async () => {
   const profile = profileFor('admin')
   const previous = versions()
-  const current = state(`admin:${profile.id}`, versions('m2', 'a1', 'n1', 'u1'))
+  const current = state(profileStateScope(profile), versions('m2', 'a1', 'n1', 'u1'))
   const db = fakeDb({ states: [current] })
   const result = await handleSyncRead(db, profile, { cursor: { scope: current.scope, versions: previous } }, { now: fixedNow })
   assert.ok(Array.isArray(result.patch.employees))
@@ -181,7 +221,7 @@ test('metadata-only invalidation reloads directory but neither attendance nor an
 
 test('attendance-only sync keeps manager department scope without loading the metadata mapping', async () => {
   const profile = profileFor('manager', ids.manager, ids.deptA)
-  const current = state(`manager:${profile.id}:${ids.deptA}`, versions('m1', 'a2', 'n1', 'u1'))
+  const current = state(profileStateScope(profile), versions('m1', 'a2', 'n1', 'u1'))
   const records = [
     rec('in-scope', ids.employee, '2026-12-04T02:00:00.000Z'),
     rec('out-of-scope', ids.outsider, '2026-12-04T02:10:00.000Z'),
@@ -283,7 +323,7 @@ test('IT bootstrap retains directory/export identity but redacts titles, roles, 
 
 test('a stale read returns only the versions captured before loading; next read detects the race', async () => {
   const profile = profileFor('admin')
-  const currentScope = `admin:${profile.id}`
+  const currentScope = profileStateScope(profile)
   const first = state(currentScope, versions('m1', 'a1', 'n1', 'u1'))
   const second = state(currentScope, versions('m1', 'a2', 'n1', 'u1'))
   const db = fakeDb({ states: [first, second], data: baseData([rec('r1', ids.employee, '2026-12-04T02:00:00.000Z')]) })
@@ -318,4 +358,4 @@ test('history personal restriction is applied for HR/Admin too and more than 50,
   )
 })
 
-console.log(JSON.stringify({ passed: true, suite: 'sync-api', cases: 12, scope: 'fake DB only; no remote service access' }))
+console.log(JSON.stringify({ passed: true, suite: 'sync-api', cases: 15, scope: 'fake DB only; no remote service access' }))

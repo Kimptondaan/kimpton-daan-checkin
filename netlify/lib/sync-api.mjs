@@ -22,6 +22,13 @@ function roleScope(profile) {
       : `${role}:${id}`
 }
 
+function profileStateScope(profile) {
+  const role = typeof profile?.role === 'string' ? profile.role : 'unknown'
+  const id = typeof profile?.id === 'string' ? profile.id.toLowerCase() : 'unknown'
+  const department = typeof profile?.department_id === 'string' ? profile.department_id.toLowerCase() : 'none'
+  return `${role}:${department}:${id}`
+}
+
 function isMissingSyncRpc(error) {
   return ['42883', 'PGRST202', 'PGRST203'].includes(error?.code)
 }
@@ -35,19 +42,34 @@ function validVersions(value) {
 
 async function readSyncState(db, profile) {
   let result
+  let missingRpc = false
   try {
     if (typeof db.rpc !== 'function') throw Object.assign(new Error('RPC unavailable'), { code: 'PGRST202' })
     result = await db.rpc('attendance_sync_state', { p_actor_uuid: profile.id })
   } catch (error) {
+    if (error?.code === '42501') throw fail('帳號已停用或權限已變更，請重新登入。', 403)
     if (!isMissingSyncRpc(error)) throw fail('同步狀態讀取失敗，請稍後重試。', 503)
+    missingRpc = true
     result = { data: null, error }
   }
-  if (result?.error && !isMissingSyncRpc(result.error)) throw fail('同步狀態讀取失敗，請稍後重試。', 503)
+  if (result?.error) {
+    if (isMissingSyncRpc(result.error)) missingRpc = true
+    else if (result.error.code === '42501') throw fail('帳號已停用或權限已變更，請重新登入。', 403)
+    else throw fail('同步狀態讀取失敗，請稍後重試。', 503)
+  }
   const state = result?.data
-  const versions = validVersions(state?.versions)
-  if (state?.ready === true && typeof state.scope === 'string' && state.scope.length > 0
-    && state.scope.length <= 512 && versions && Array.isArray(state.channels)
-    && state.channels.every((channel) => typeof channel === 'string' && channel.length <= 128)) {
+  if (state?.ready === true) {
+    if (typeof state.scope !== 'string' || state.scope.length === 0 || state.scope.length > 512) {
+      throw fail('同步狀態格式不正確，請稍後重試。', 503)
+    }
+    if (state.scope !== profileStateScope(profile)) {
+      throw fail('帳號權限已變更，請重新登入。', 403)
+    }
+    const versions = validVersions(state.versions)
+    if (!versions || !Array.isArray(state.channels)
+      || !state.channels.every((channel) => typeof channel === 'string' && channel.length <= 128)) {
+      throw fail('同步狀態格式不正確，請稍後重試。', 503)
+    }
     return {
       ready: true,
       scope: state.scope,
@@ -55,6 +77,8 @@ async function readSyncState(db, profile) {
       channels: [...new Set(state.channels)].slice(0, 32),
     }
   }
+
+  if (!missingRpc) throw fail('同步狀態格式不正確，請稍後重試。', 503)
 
   // Until the additive SQL RPC is installed, deliberately return no realtime
   // channels and a changing opaque timestamp. The caller then refreshes only

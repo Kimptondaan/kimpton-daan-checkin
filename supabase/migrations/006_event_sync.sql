@@ -1,7 +1,7 @@
 -- 006_event_sync.sql
--- Additive, server-only invalidation versions and private Realtime Broadcast hints.
--- Apply after 001-005. No attendance, profile, department, network, or announcement
--- history is deleted or rewritten by this migration.
+-- Additive, server-only invalidation versions via RLS-filtered Realtime Postgres Changes.
+-- Apply after 001-005. No existing attendance, profile, department, network, or
+-- announcement history is deleted or rewritten.
 
 begin;
 
@@ -13,7 +13,6 @@ create table if not exists public.attendance_sync_versions (
   attendance bigint not null default 0 check (attendance >= 0),
   network bigint not null default 0 check (network >= 0),
   announcement bigint not null default 0 check (announcement >= 0),
-  updated_at timestamptz not null default clock_timestamp(),
   constraint attendance_sync_versions_topic_check check (
     topic ~ '^attendance:(all|shared|user:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|department:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$'
   )
@@ -21,10 +20,34 @@ create table if not exists public.attendance_sync_versions (
 
 alter table public.attendance_sync_versions enable row level security;
 revoke all on public.attendance_sync_versions from public, anon, authenticated, service_role;
+grant select on public.attendance_sync_versions to authenticated;
+drop policy if exists "Active profiles can read authorized attendance sync versions"
+  on public.attendance_sync_versions;
+create policy "Active profiles can read authorized attendance sync versions"
+on public.attendance_sync_versions
+for select
+to authenticated
+using (
+  exists (
+    select 1
+    from public.current_profile() actor
+    where actor.id = auth.uid()
+      and actor.is_active = true
+      and case
+        when topic = 'attendance:shared' then true
+        when topic = 'attendance:all' then actor.role in ('admin', 'hr', 'it')
+        when topic = 'attendance:user:' || actor.id::text then true
+        when actor.role = 'manager'
+          and actor.department_id is not null
+          and topic = 'attendance:department:' || actor.department_id::text then true
+        else false
+      end
+  )
+);
 
--- Internal helper: bump only the selected counter, then best-effort send a
--- two-field hint. A Broadcast failure is caught after the counter update so it
--- cannot roll back an already accepted punch or configuration write.
+-- Internal helper: bump only the selected counter. The committed version row is
+-- the only Realtime Postgres Changes payload; no attendance or profile fields
+-- are published.
 create or replace function public.attendance_sync_publish(
   p_topic text,
   p_scope text
@@ -34,8 +57,6 @@ language plpgsql
 security definer
 set search_path = public, pg_temp
 as $$
-declare
-  next_version bigint;
 begin
   if p_scope not in ('metadata', 'attendance', 'network', 'announcement') then
     raise exception using errcode = '22023', message = 'Invalid sync scope';
@@ -49,40 +70,19 @@ begin
   end if;
 
   insert into public.attendance_sync_versions (
-    topic, metadata, attendance, network, announcement, updated_at
+    topic, metadata, attendance, network, announcement
   ) values (
     p_topic,
     case when p_scope = 'metadata' then 1 else 0 end,
     case when p_scope = 'attendance' then 1 else 0 end,
     case when p_scope = 'network' then 1 else 0 end,
-    case when p_scope = 'announcement' then 1 else 0 end,
-    clock_timestamp()
+    case when p_scope = 'announcement' then 1 else 0 end
   )
   on conflict (topic) do update set
     metadata = public.attendance_sync_versions.metadata + case when p_scope = 'metadata' then 1 else 0 end,
     attendance = public.attendance_sync_versions.attendance + case when p_scope = 'attendance' then 1 else 0 end,
     network = public.attendance_sync_versions.network + case when p_scope = 'network' then 1 else 0 end,
-    announcement = public.attendance_sync_versions.announcement + case when p_scope = 'announcement' then 1 else 0 end,
-    updated_at = clock_timestamp()
-  returning case p_scope
-    when 'metadata' then metadata
-    when 'attendance' then attendance
-    when 'network' then network
-    else announcement
-  end into next_version;
-
-  begin
-    perform realtime.send(
-      jsonb_build_object('scope', p_scope, 'version', next_version::text),
-      'changed',
-      p_topic,
-      true
-    );
-  exception when others then
-    -- Reconciliation uses the persisted version on focus/reconnect. Do not let
-    -- a transient Realtime failure undo the database transaction.
-    raise warning 'attendance sync Broadcast failed (SQLSTATE %)', SQLSTATE;
-  end;
+    announcement = public.attendance_sync_versions.announcement + case when p_scope = 'announcement' then 1 else 0 end;
 end;
 $$;
 
@@ -159,68 +159,26 @@ revoke all on function public.attendance_sync_state(uuid)
   from public, anon, authenticated;
 grant execute on function public.attendance_sync_state(uuid) to service_role;
 
--- Private reads are limited to active profiles and the exact topic set derived
--- from current DB roles. Unknown attendance topics fail closed. No client INSERT
--- policy or INSERT grant is created; sending is performed by realtime.send above.
-alter table realtime.messages enable row level security;
-drop policy if exists "Active profiles can read scoped attendance sync broadcasts" on realtime.messages;
-create policy "Active profiles can read scoped attendance sync broadcasts"
-on realtime.messages
-for select
-to authenticated
-using (
-  extension = 'broadcast'
-  and exists (
-    select 1
-    from public.current_profile() actor
-    where actor.id = auth.uid()
-      and actor.is_active = true
-      and case
-        when realtime.topic() = 'attendance:shared' then true
-        when realtime.topic() = 'attendance:all' then actor.role in ('admin', 'hr', 'it')
-        when realtime.topic() = 'attendance:user:' || actor.id::text then true
-        when actor.role = 'manager'
-          and actor.department_id is not null
-          and realtime.topic() = 'attendance:department:' || actor.department_id::text then true
-        else false
-        end
-  )
-);
-
--- PostgreSQL combines permissive SELECT policies with OR. This restrictive
--- fence ensures an unrelated pre-existing broad policy cannot widen access to
--- attendance:* topics, while leaving unrelated Realtime topics unchanged.
-drop policy if exists "Attendance sync scope cannot be widened" on realtime.messages;
-create policy "Attendance sync scope cannot be widened"
-on realtime.messages
-as restrictive
-for select
-to authenticated
-using (
-  realtime.topic() not like 'attendance:%'
-  or (
-    extension = 'broadcast'
-    and exists (
-      select 1
-      from public.current_profile() actor
-      where actor.id = auth.uid()
-        and actor.is_active = true
-        and case
-          when realtime.topic() = 'attendance:shared' then true
-          when realtime.topic() = 'attendance:all' then actor.role in ('admin', 'hr', 'it')
-          when realtime.topic() = 'attendance:user:' || actor.id::text then true
-          when actor.role = 'manager'
-            and actor.department_id is not null
-            and realtime.topic() = 'attendance:department:' || actor.department_id::text then true
-          else false
-        end
-    )
-  )
-);
-
--- Do not grant clients a way to send through realtime.messages. Existing read
--- grants and policies are otherwise left intact.
-revoke insert on table realtime.messages from public, anon, authenticated;
+-- Only this RLS-filtered version table is added to Supabase Realtime. The
+-- publication is owned by the project SQL role; no realtime.messages policy,
+-- grant, or managed-table ownership change is required.
+do $$
+begin
+  if not exists (
+    select 1 from pg_publication where pubname = 'supabase_realtime'
+  ) then
+    raise exception using errcode = '42704', message = 'supabase_realtime publication not found';
+  end if;
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime'
+      and schemaname = 'public'
+      and tablename = 'attendance_sync_versions'
+  ) then
+    execute 'alter publication supabase_realtime add table public.attendance_sync_versions';
+  end if;
+end;
+$$;
 
 create or replace function public.attendance_sync_profile_trigger()
 returns trigger
