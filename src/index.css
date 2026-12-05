@@ -558,3 +558,6 @@ button { min-height: 40px; }
   .mobile-employee-nav button { flex: 1 1 145px; min-width: 0; white-space: normal; line-height: 1.4; }
   .mobile-employee-nav button svg { flex: 0 0 auto; }
 }
+
+.global-sync-status { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px 18px; padding: 7px 24px; font-size: 12px; line-height: 1.5; color: #365952; background: #edf3ef; border-bottom: 1px solid #d3dfd6; }
+@media (max-width: 680px) { .global-sync-status { justify-content: flex-start; padding: 7px 16px; font-size: 11px; } }

@@ -35,6 +35,10 @@ import { fromTaipeiLocal, toTaipeiLocal, toTxt } from './lib/demoStore'
 import AnnouncementPanel from './components/AnnouncementPanel'
 import ChangePasswordPanel from './components/ChangePasswordPanel'
 import { supabase, supabaseReady } from './lib/supabase'
+import { mergeSyncReply } from './lib/cloudSync'
+import { executePunchFlow } from './lib/punchFlow'
+import type { SyncCursor, SyncReply, HistoryQuery, HistoryReply } from './lib/cloudSync'
+import { startSyncSchedule } from './lib/eventSync'
 import {
   addAttendanceCloud,
   addDepartmentCloud,
@@ -42,7 +46,8 @@ import {
   changeOwnPasswordCloud,
   addEmployeeCloud,
   importEmployeesCloud,
-  loadCloudData,
+  readCloudSync,
+  queryHistoryCloud,
   punchCloud,
   saveAnnouncementCloud,
   saveNetworkCloud,
@@ -74,6 +79,8 @@ type DepartmentPatch = { code: string; name: string; manager?: string }
 type Toast = { tone: 'success' | 'error' | 'info'; message: string }
 type BusyAction = string | null
 type SaveAnnouncement = (format: Announcement['format'], items: string[], expectedVersion: number) => Promise<boolean>
+type LoadHistory = (query: HistoryQuery) => Promise<HistoryReply>
+type ExportAttendance = (records: DemoData['records'], employees?: Employee[]) => void
 
 function taipeiInputToIso(value: string) {
   try { return fromTaipeiLocal(value) } catch { return null }
@@ -149,6 +156,12 @@ function App() {
   const busyRef = useRef<BusyAction>(null)
   const refreshPromiseRef = useRef<Promise<DemoData> | null>(null)
   const refreshGenerationRef = useRef(0)
+  const snapshotRef = useRef<DemoData | null>(null)
+  const cursorRef = useRef<SyncCursor | null>(null)
+  const userIdRef = useRef<string | null>(null)
+  const [channelsKey, setChannelsKey] = useState('[]')
+  const [realtimeAvailable, setRealtimeAvailable] = useState(false)
+  const [syncStatus, setSyncStatus] = useState('通知連線建立中')
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 1000)
@@ -160,6 +173,14 @@ function App() {
     const timer = window.setTimeout(() => setToast(null), 3600)
     return () => window.clearTimeout(timer)
   }, [toast])
+
+  useEffect(() => {
+    if (session?.role === 'employee') {
+      setActiveView(current => ['dashboard', 'attendance', 'password'].includes(current) ? current : 'dashboard')
+    } else if (session && session.role !== 'admin' && session.role !== 'hr') {
+      setActiveView(current => ['dashboard', 'attendance', 'announcement', 'clock', 'personal', 'password'].includes(current) ? current : 'dashboard')
+    }
+  }, [session?.role])
 
   const notify = (message: string, tone: Toast['tone'] = 'success') => setToast({ message, tone })
 
@@ -177,6 +198,7 @@ function App() {
   }
 
   function applySnapshot(snapshot: DemoData, syncNetworkDraft = false) {
+    snapshotRef.current = snapshot
     setCloudData(snapshot)
     if (syncNetworkDraft) {
       setNetworkDraft(snapshot.network?.allowedIps?.join('\n') ?? '')
@@ -191,6 +213,18 @@ function App() {
     })
   }
 
+  function applySyncReply(reply: SyncReply, syncNetworkDraft = false) {
+    const snapshot = mergeSyncReply(snapshotRef.current, cursorRef.current, reply)
+    const employee = snapshot.employees.find(item => item.id === userIdRef.current)
+    if (!employee?.active) throw Object.assign(new Error('此帳號已停用，請重新登入。'), { status: 403 })
+    cursorRef.current = reply.cursor
+    setChannelsKey(JSON.stringify(reply.channels))
+    setRealtimeAvailable(reply.realtimeAvailable)
+    applySnapshot(snapshot, syncNetworkDraft)
+    setLastSyncedAt(reply.checkedAt)
+    return snapshot
+  }
+
   function refreshSnapshot(force = false) {
     if (force) {
       refreshGenerationRef.current += 1
@@ -198,9 +232,9 @@ function App() {
     }
     if (refreshPromiseRef.current) return refreshPromiseRef.current
     const generation = refreshGenerationRef.current
-    const promise = loadCloudData().then((snapshot) => {
-      if (generation === refreshGenerationRef.current) applySnapshot(snapshot)
-      return snapshot
+    const promise = readCloudSync(cursorRef.current, force, userIdRef.current ?? undefined).then((reply) => {
+      if (generation !== refreshGenerationRef.current) return snapshotRef.current ?? EMPTY_DATA
+      return applySyncReply(reply)
     }).finally(() => {
       if (refreshPromiseRef.current === promise) refreshPromiseRef.current = null
     })
@@ -210,13 +244,19 @@ function App() {
 
   async function openCloudSession(userId: string) {
     if (!supabase) throw new Error('網站的 Supabase 連線設定尚未完成。')
-    const snapshot = await loadCloudData()
+    const generation = ++refreshGenerationRef.current
+    userIdRef.current = userId
+    cursorRef.current = null
+    snapshotRef.current = null
+    const reply = await readCloudSync(null, true, userId)
+    if (generation !== refreshGenerationRef.current) return
+    const snapshot = mergeSyncReply(null, null, reply)
     const employee = snapshot.employees.find((item) => item.id === userId)
     if (!employee) throw new Error('找不到自己的雲端員工資料。')
     if (!employee.active) throw new Error('此帳號已停用，請聯絡管理者。')
     const accessRole = employee.accessRole
     if (!accessRole || !VALID_USER_ROLES.has(accessRole)) throw new Error('雲端員工權限資料不正確，請聯絡管理者。')
-    applySnapshot(snapshot, true)
+    applySyncReply(reply, true)
     setPunchFeedback(null)
     setSession({ role: accessRole, employee })
     setActiveView(['it', 'hr', 'manager'].includes(accessRole) ? 'clock' : 'dashboard')
@@ -238,6 +278,10 @@ function App() {
       if (event === 'SIGNED_OUT' && alive) {
         refreshGenerationRef.current += 1
         refreshPromiseRef.current = null
+        snapshotRef.current = null
+        cursorRef.current = null
+        userIdRef.current = null
+        setChannelsKey('[]')
         setSession(null)
         setCloudData(null)
         setLastSyncedAt(null)
@@ -247,14 +291,14 @@ function App() {
   }, [])
 
   useEffect(() => {
-    if (!cloudData || !session?.employee) return
+    if (!session?.employee || !supabase) return
     let alive = true
-    const refresh = async () => {
-      if (document.visibilityState !== 'visible') return
+    const connected = new Set<string>()
+    const topics = JSON.parse(channelsKey) as string[]
+    const refresh = async (force: boolean) => {
       try {
-        const requestedGeneration = refreshGenerationRef.current
-        const snapshot = await refreshSnapshot()
-        if (!alive || requestedGeneration !== refreshGenerationRef.current) return
+        const snapshot = await refreshSnapshot(force)
+        if (!alive) return
         const employee = snapshot.employees.find((item) => item.id === session.employee?.id)
         if (!employee?.active) { await logout(); return }
         setSession({ role: employee.accessRole ?? 'employee', employee })
@@ -264,13 +308,37 @@ function App() {
         if (status === 401 || status === 403) {
           await logout()
           setLoginError(errorText(error, '登入已失效，請重新登入。'))
-        } else notify('雲端資料更新失敗，目前顯示上次成功讀取結果；請檢查網路。', 'error')
+        } else setSyncStatus('補同步失敗，顯示上次成功資料；請檢查網路')
       }
     }
-    const timer = window.setInterval(() => { void refresh() }, 15000)
-    window.addEventListener('focus', refresh)
-    return () => { alive = false; window.clearInterval(timer); window.removeEventListener('focus', refresh) }
-  }, [Boolean(cloudData), session?.employee?.id])
+    const schedule = startSyncSchedule({
+      windowTarget: window, documentTarget: document,
+      visible: () => document.visibilityState === 'visible', refresh,
+      setTimeout: (callback, delay) => window.setTimeout(callback, delay),
+      clearTimeout: timer => window.clearTimeout(timer as number),
+      setInterval: (callback, delay) => window.setInterval(callback, delay),
+      clearInterval: timer => window.clearInterval(timer as number),
+    })
+    setSyncStatus(realtimeAvailable ? '通知連線建立中' : '通知尚未啟用；每5分鐘核對，切回頁面立即更新')
+    const channels = realtimeAvailable ? topics.map(topic => supabase!.channel(topic, { config: { private: true } })
+      .on('broadcast', { event: 'changed' }, () => schedule.changed())
+      .subscribe(status => {
+        if (!alive) return
+        if (status === 'SUBSCRIBED') {
+          connected.add(topic)
+          setSyncStatus(connected.size === topics.length ? '變更通知已連線；每5分鐘補同步' : '部分通知連線建立中')
+          schedule.reconnected()
+        } else {
+          connected.delete(topic)
+          setSyncStatus('變更通知中斷；每5分鐘核對，切回頁面立即更新')
+        }
+      })) : []
+    return () => {
+      alive = false
+      schedule.stop()
+      for (const channel of channels) void supabase?.removeChannel(channel)
+    }
+  }, [session?.employee?.id, channelsKey, realtimeAvailable])
 
   async function handleLogin(event: FormEvent) {
     event.preventDefault()
@@ -312,6 +380,12 @@ function App() {
     }
     setSession(null)
     setCloudData(null)
+    refreshGenerationRef.current += 1
+    refreshPromiseRef.current = null
+    snapshotRef.current = null
+    cursorRef.current = null
+    userIdRef.current = null
+    setChannelsKey('[]')
     setLastSyncedAt(null)
     setEmployeeNo('')
     setPassword('')
@@ -328,18 +402,27 @@ function App() {
     if (!cloudData) { setPunchFeedback({ tone: 'error', message: '雲端資料尚未載入，暫時不能刷卡。' }); return }
     setPunchBusy(true)
     try {
-      await punchCloud(type, session.employee.id)
-      setPunchFeedback({ tone: 'success', message: type === 'check_in' ? '上班刷卡已儲存至雲端。' : '下班刷卡已儲存至雲端。' })
-      try { await refreshSnapshot(true) }
-      catch { setPunchFeedback({ tone: 'info', message: '刷卡已儲存至雲端，但畫面更新失敗；請重新整理查看，不需要重刷。' }) }
-    } catch (error) { setPunchFeedback({ tone: 'error', message: errorText(error, '刷卡未儲存成功。') }) }
+      const expectedUserId = session.employee.id
+      await executePunchFlow(type, expectedUserId, {
+        write: punchCloud,
+        currentUserId: () => userIdRef.current,
+        getSnapshot: () => snapshotRef.current,
+        setSnapshot: snapshot => { snapshotRef.current = snapshot; setCloudData(snapshot) },
+        invalidatePendingReads: () => { refreshGenerationRef.current += 1; refreshPromiseRef.current = null },
+        refresh: () => refreshSnapshot(false),
+        setFeedback: setPunchFeedback,
+        formatTime: formatTaipeiTime,
+      })
+    }
     finally { setPunchBusy(false) }
   }
 
   async function refreshAfterWrite(successMessage: string, syncNetworkDraft = false) {
     notify(successMessage)
+    refreshGenerationRef.current += 1
+    refreshPromiseRef.current = null
     try {
-      const snapshot = await refreshSnapshot(true)
+      const snapshot = await refreshSnapshot(false)
       if (syncNetworkDraft) {
         setNetworkDraft(snapshot.network.allowedIps.join('\n'))
         setNetworkModeDraft(snapshot.network.mode)
@@ -356,7 +439,10 @@ function App() {
     if (!startBusy(action)) return false
     try {
       const result = await saveAnnouncementCloud(format, items, expectedVersion, session?.employee?.id)
-      setCloudData(current => ({ ...(current ?? data), announcement: result.announcement }))
+      const current = snapshotRef.current ?? data
+      const updated = { ...current, announcement: result.announcement }
+      snapshotRef.current = updated
+      setCloudData(updated)
       await refreshAfterWrite('公告已儲存。')
       return true
     } catch (error) {
@@ -574,8 +660,16 @@ function App() {
     }
   }
 
-  function exportAttendance(records: DemoData['records']) {
-    const txt = toTxt(records, data.employees)
+  async function loadHistory(query: HistoryQuery) {
+    const expectedUserId = userIdRef.current
+    if (!expectedUserId) throw new Error('請重新登入。')
+    const result = await queryHistoryCloud(query, expectedUserId)
+    if (expectedUserId !== userIdRef.current) throw new Error('登入帳號已變更，請重新查詢。')
+    return result
+  }
+
+  function exportAttendance(records: DemoData['records'], employees = data.employees) {
+    const txt = toTxt(records, employees)
     const blob = new Blob([txt], { type: 'text/plain;charset=utf-8;' })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
@@ -591,10 +685,12 @@ function App() {
   }
 
   if (session.role === 'employee' && session.employee) {
-    return <EmployeePortal employee={session.employee} data={data} now={now} lastSyncedAt={lastSyncedAt} activeView={activeView} setActiveView={setActiveView} handlePunch={handlePunch} punchBusy={punchBusy} punchFeedback={punchFeedback} saveAnnouncement={saveAnnouncement} announcementBusy={busyAction !== null} exportAttendance={exportAttendance} changeOwnPassword={changeOwnPassword} changePasswordBusy={busyAction !== null} logout={logout} toast={toast} />
+    return <><SyncStatus status={syncStatus} lastSyncedAt={lastSyncedAt} /><EmployeePortal key={cursorRef.current?.scope} loadHistory={loadHistory} employee={session.employee} data={data} now={now} lastSyncedAt={lastSyncedAt} activeView={activeView} setActiveView={setActiveView} handlePunch={handlePunch} punchBusy={punchBusy} punchFeedback={punchFeedback} saveAnnouncement={saveAnnouncement} announcementBusy={busyAction !== null} exportAttendance={exportAttendance} changeOwnPassword={changeOwnPassword} changePasswordBusy={busyAction !== null} logout={logout} toast={toast} /></>
   }
 
-  return <AdminShell
+  return <><SyncStatus status={syncStatus} lastSyncedAt={lastSyncedAt} /><AdminShell
+    key={cursorRef.current?.scope}
+    loadHistory={loadHistory}
     data={data}
     employee={session.employee}
     handlePunch={handlePunch}
@@ -631,7 +727,7 @@ function App() {
     saveAnnouncement={saveAnnouncement}
     busyAction={busyAction}
     toast={toast}
-  />
+  /></>
 }
 
 function LoginPage(props: {
@@ -658,8 +754,8 @@ function LoginPage(props: {
   </main>
 }
 
-function EmployeePortal({ employee, data, now, lastSyncedAt, activeView, setActiveView, handlePunch, punchBusy, punchFeedback, saveAnnouncement, announcementBusy, exportAttendance, changeOwnPassword, changePasswordBusy, logout, toast }: {
-  employee: Employee; data: DemoData; now: Date; lastSyncedAt: string | null; activeView: View; setActiveView: (value: View) => void; handlePunch: (type: 'check_in' | 'check_out') => void; punchBusy: boolean; punchFeedback: Toast | null; saveAnnouncement: SaveAnnouncement; announcementBusy: boolean; exportAttendance: (records: DemoData['records']) => void; changeOwnPassword: (currentPassword: string, newPassword: string) => Promise<void>; changePasswordBusy: boolean; logout: () => void | Promise<boolean>; toast: Toast | null
+function EmployeePortal({ loadHistory, employee, data, now, lastSyncedAt, activeView, setActiveView, handlePunch, punchBusy, punchFeedback, saveAnnouncement, announcementBusy, exportAttendance, changeOwnPassword, changePasswordBusy, logout, toast }: {
+  loadHistory: LoadHistory; employee: Employee; data: DemoData; now: Date; lastSyncedAt: string | null; activeView: View; setActiveView: (value: View) => void; handlePunch: (type: 'check_in' | 'check_out') => void; punchBusy: boolean; punchFeedback: Toast | null; saveAnnouncement: SaveAnnouncement; announcementBusy: boolean; exportAttendance: ExportAttendance; changeOwnPassword: (currentPassword: string, newPassword: string) => Promise<void>; changePasswordBusy: boolean; logout: () => void | Promise<boolean>; toast: Toast | null
 }) {
   const todayRecords = data.records.filter((record) => record.employeeId === employee.id && isSameTaipeiDay(record.punchedAt))
   const didCheckIn = todayRecords.some((record) => record.type === 'check_in')
@@ -689,7 +785,7 @@ function EmployeePortal({ employee, data, now, lastSyncedAt, activeView, setActi
       <main className="employee-main">
         <div className="page-heading"><div><p className="eyebrow">EMPLOYEE PORTAL</p><h1>{pageTitle}</h1><p className="muted">{formatTaipeiDate(now.toISOString())} · {formatTaipeiTime(now.toISOString())}</p></div></div>
         {activeView === 'dashboard' && <EmployeeDashboard employee={employee} data={data} now={now} lastSyncedAt={lastSyncedAt} didCheckIn={didCheckIn} didCheckOut={didCheckOut} handlePunch={handlePunch} punchBusy={punchBusy} punchFeedback={punchFeedback} saveAnnouncement={saveAnnouncement} canEditAnnouncement={false} announcementBusy={announcementBusy} />}
-        {activeView === 'attendance' && <PersonalRecords records={latestRecords} allRecords={data.records.filter((record) => record.employeeId === employee.id)} exportAttendance={exportAttendance} />}
+        {activeView === 'attendance' && <PersonalRecords loadHistory={loadHistory} records={latestRecords} allRecords={data.records.filter((record) => record.employeeId === employee.id)} exportAttendance={exportAttendance} />}
         {activeView === 'password' && <ChangePasswordPanel key={employee.id} onChangePassword={changeOwnPassword} busy={changePasswordBusy} />}
       </main>
     </div>
@@ -701,7 +797,7 @@ function EmployeeDashboard({ employee, data, now, lastSyncedAt, didCheckIn, didC
   const todayRecords = data.records.filter((record) => record.employeeId === employee.id && isSameTaipeiDay(record.punchedAt))
   const checkIn = todayRecords.find((record) => record.type === 'check_in')
   const checkOut = todayRecords.find((record) => record.type === 'check_out')
-  return <><AnnouncementPanel announcement={data.announcement} canEdit={canEditAnnouncement} saving={announcementBusy} onSave={saveAnnouncement} /><PunchFeedbackMessage feedback={punchFeedback} /><section className="punch-grid"><button className={`punch-card check-in ${didCheckIn ? 'done' : ''}`} disabled={punchBusy} aria-busy={punchBusy} onClick={() => handlePunch('check_in')}><div className="punch-card-top"><span className="punch-index">01</span><span className="punch-state">{didCheckIn ? '已完成' : '尚未刷卡'}</span></div><div className="punch-icon"><ArrowDownToLine size={25} /></div><h3>上班刷卡</h3><p>{checkIn ? `最近一次 ${formatTaipeiDateTime(checkIn.punchedAt)}` : '記錄你的到班時間'}</p><span className="punch-action">再次刷卡 <ChevronRight size={17} /></span></button><button className={`punch-card check-out ${didCheckOut ? 'done' : ''}`} disabled={punchBusy} aria-busy={punchBusy} onClick={() => handlePunch('check_out')}><div className="punch-card-top"><span className="punch-index">02</span><span className="punch-state">{didCheckOut ? '已完成' : '尚未刷卡'}</span></div><div className="punch-icon"><ArrowLeft size={25} /></div><h3>下班刷卡</h3><p>{checkOut ? `最近一次 ${formatTaipeiDateTime(checkOut.punchedAt)}` : '結束班次時記得刷卡'}</p><span className="punch-action">再次刷卡 <ChevronRight size={17} /></span></button></section><PunchNetworkStatus employee={employee} networkMode={data.network.mode} /><section className="employee-status-row"><div className="section-label">TODAY AT A GLANCE</div><div className="status-list"><div><span className={didCheckIn ? 'mini-status done' : 'mini-status'}>{didCheckIn ? <Check size={14} /> : '—'}</span><span>上班時間</span><strong>{checkIn ? formatTaipeiDateTime(checkIn.punchedAt).slice(-5) : '待刷卡'}</strong></div><div><span className={didCheckOut ? 'mini-status done' : 'mini-status'}>{didCheckOut ? <Check size={14} /> : '—'}</span><span>下班時間</span><strong>{checkOut ? formatTaipeiDateTime(checkOut.punchedAt).slice(-5) : '待刷卡'}</strong></div></div></section><p className="cloud-sync-note">雲端資料最後更新 {lastSyncedAt ? formatTaipeiTime(lastSyncedAt) : '尚未成功更新'}；可見頁面約15秒自動更新</p><p className="cloud-snapshot-note">若目前網路中斷，仍顯示上次成功讀取的快照；刷卡授權仍由伺服器判定。</p></>
+  return <><AnnouncementPanel announcement={data.announcement} canEdit={canEditAnnouncement} saving={announcementBusy} onSave={saveAnnouncement} /><PunchFeedbackMessage feedback={punchFeedback} /><section className="punch-grid"><button className={`punch-card check-in ${didCheckIn ? 'done' : ''}`} disabled={punchBusy} aria-busy={punchBusy} onClick={() => handlePunch('check_in')}><div className="punch-card-top"><span className="punch-index">01</span><span className="punch-state">{didCheckIn ? '已完成' : '尚未刷卡'}</span></div><div className="punch-icon"><ArrowDownToLine size={25} /></div><h3>上班刷卡</h3><p>{checkIn ? `最近一次 ${formatTaipeiDateTime(checkIn.punchedAt)}` : '記錄你的到班時間'}</p><span className="punch-action">再次刷卡 <ChevronRight size={17} /></span></button><button className={`punch-card check-out ${didCheckOut ? 'done' : ''}`} disabled={punchBusy} aria-busy={punchBusy} onClick={() => handlePunch('check_out')}><div className="punch-card-top"><span className="punch-index">02</span><span className="punch-state">{didCheckOut ? '已完成' : '尚未刷卡'}</span></div><div className="punch-icon"><ArrowLeft size={25} /></div><h3>下班刷卡</h3><p>{checkOut ? `最近一次 ${formatTaipeiDateTime(checkOut.punchedAt)}` : '結束班次時記得刷卡'}</p><span className="punch-action">再次刷卡 <ChevronRight size={17} /></span></button></section><PunchNetworkStatus employee={employee} networkMode={data.network.mode} /><section className="employee-status-row"><div className="section-label">TODAY AT A GLANCE</div><div className="status-list"><div><span className={didCheckIn ? 'mini-status done' : 'mini-status'}>{didCheckIn ? <Check size={14} /> : '—'}</span><span>上班時間</span><strong>{checkIn ? formatTaipeiDateTime(checkIn.punchedAt).slice(-5) : '待刷卡'}</strong></div><div><span className={didCheckOut ? 'mini-status done' : 'mini-status'}>{didCheckOut ? <Check size={14} /> : '—'}</span><span>下班時間</span><strong>{checkOut ? formatTaipeiDateTime(checkOut.punchedAt).slice(-5) : '待刷卡'}</strong></div></div></section><p className="cloud-sync-note">雲端資料最後更新 {lastSyncedAt ? formatTaipeiTime(lastSyncedAt) : '尚未成功更新'}；變更通知觸發更新，前景每5分鐘補同步</p><p className="cloud-snapshot-note">若目前網路中斷，仍顯示上次成功讀取的快照；刷卡授權仍由伺服器判定。</p></>
 }
 
 function PunchFeedbackMessage({ feedback }: { feedback: Toast | null }) {
@@ -752,27 +848,48 @@ function PunchNetworkStatus({ employee, networkMode }: { employee: Employee; net
   return <section className="punch-network-status" aria-labelledby="punch-network-title" aria-live="polite"><div className="punch-network-heading"><div><strong id="punch-network-title"><Network size={16} />刷卡網路狀態</strong><span>僅查詢目前登入帳號；觀察 IP 與刷卡授權仍以伺服器回覆為準。</span></div><button type="button" className="secondary-button" onClick={inspectNetwork} disabled={readingBusy}><Network size={15} />{readingBusy ? '檢查中…' : '重新檢查網路'}</button></div>{readingBusy ? <p className="punch-network-message">正在向伺服器檢查目前網路，尚未確認允許刷卡。</p> : readError ? <p className="punch-network-message error">刷卡網路狀態檢查失敗：{readError} 尚未確認允許，請重新檢查網路。</p> : result ? <div className={`punch-network-result ${result.canPunch ? 'allowed' : 'denied'}`}><div><span>觀察到的公網 IP</span><strong>{result.observedIp ?? '無法取得'}</strong></div><div><span>公司 IP 限制</span><strong>{result.mode === 'strict' ? '已啟用' : '未限制 IP'}</strong></div><div><span>目前刷卡</span><strong>{result.canPunch ? '允許刷卡' : '拒絕刷卡'}</strong></div><div><span>ADMIN 例外</span><strong>{result.adminExempt ? '是，本帳號適用' : '否，本帳號不適用'}</strong></div></div> : <p className="punch-network-message">尚未取得伺服器判定，不會假稱允許刷卡。</p>}</section>
 }
 
-function PersonalRecords({ records, allRecords, exportAttendance }: { records: DemoData['records']; allRecords: DemoData['records']; exportAttendance: (records: DemoData['records']) => void }) {
+function PersonalRecords({ records, loadHistory, exportAttendance }: { records: DemoData['records']; allRecords: DemoData['records']; loadHistory: LoadHistory; exportAttendance: ExportAttendance }) {
   const [downloadStart, setDownloadStart] = useState('')
   const [downloadEnd, setDownloadEnd] = useState('')
   const [downloadError, setDownloadError] = useState('')
-  const filteredPersonalRecords = allRecords.filter((record) => { const time = new Date(record.punchedAt).getTime(); const start = taipeiInputToIso(downloadStart); const end = taipeiInputToIso(downloadEnd); return (!start || time >= new Date(start).getTime()) && (!end || time <= new Date(end).getTime()) })
-  function download() {
+  const [loading, setLoading] = useState(false)
+  const [history, setHistory] = useState<DemoData['records'] | null>(null)
+  const mounted = useRef(true)
+  const requestGeneration = useRef(0)
+  useEffect(() => {
+    mounted.current = true
+    const requestId = ++requestGeneration.current
+    setLoading(true)
+    void loadHistory({ personal: true }).then(result => {
+      if (mounted.current && requestId === requestGeneration.current) setHistory(result.records)
+    }).catch(error => {
+      if (mounted.current && requestId === requestGeneration.current) setDownloadError(errorText(error, '歷史讀取失敗，請重新查詢。'))
+    }).finally(() => { if (mounted.current && requestId === requestGeneration.current) setLoading(false) })
+    return () => { mounted.current = false; requestGeneration.current += 1 }
+  }, [])
+  async function download() {
     const start = downloadStart ? taipeiInputToIso(downloadStart) : null
     const end = downloadEnd ? taipeiInputToIso(downloadEnd) : null
     if ((downloadStart && !start) || (downloadEnd && !end)) { setDownloadError('請輸入有效的台北日期時間。'); return }
     if (start && end && new Date(start).getTime() > new Date(end).getTime()) { setDownloadError('開始時間不可晚於結束時間。'); return }
     setDownloadError('')
-    exportAttendance(filteredPersonalRecords)
+    setLoading(true)
+    const requestId = ++requestGeneration.current
+    try {
+      const result = await loadHistory({ personal: true, start: start ?? undefined, end: end ?? undefined })
+      if (mounted.current && requestId === requestGeneration.current) exportAttendance(result.records, result.employees)
+    } catch (error) { if (mounted.current && requestId === requestGeneration.current) setDownloadError(errorText(error, '下載讀取失敗；未產生不完整檔案。')) }
+    finally { if (mounted.current && requestId === requestGeneration.current) setLoading(false) }
   }
-  return <section className="content-card personal-records"><div className="card-heading"><div><p className="eyebrow">MY ATTENDANCE</p><h2>最近刷卡</h2></div><div className="heading-actions"><label className="download-time-field">開始<input type="datetime-local" value={downloadStart} onChange={(event) => setDownloadStart(event.target.value)} /></label><label className="download-time-field">結束<input type="datetime-local" value={downloadEnd} onChange={(event) => setDownloadEnd(event.target.value)} /></label><button className="secondary-button" onClick={download}><Download size={16} />下載我的 TXT</button><FileSpreadsheet size={22} /></div></div>{downloadError && <p className="download-error">{downloadError}</p>}{records.length === 0 ? <EmptyState title="還沒有刷卡紀錄" detail="完成第一次刷卡後，紀錄會出現在這裡。" /> : <div className="simple-list">{records.map((record) => <div className="simple-row" key={record.id}><div className={`record-badge ${record.type}`}>{record.type === 'check_in' ? <ArrowDownToLine size={16} /> : <ArrowLeft size={16} />}</div><div><strong>{record.type === 'check_in' ? '上班刷卡' : '下班刷卡'}</strong><small>{formatTaipeiDate(record.punchedAt)} · {record.networkName}</small></div><time>{formatTaipeiDateTime(record.punchedAt)}</time></div>)}</div>}</section>
+  const visibleRecords = (history ?? records).slice(0, 6)
+  return <section className="content-card personal-records"><div className="card-heading"><div><p className="eyebrow">MY ATTENDANCE</p><h2>最近刷卡</h2><p className="muted">歷史只在開啟此頁或下載時讀取；TXT 依所選區間重新查詢。</p></div><div className="heading-actions"><label className="download-time-field">開始<input type="datetime-local" value={downloadStart} onChange={event => setDownloadStart(event.target.value)} /></label><label className="download-time-field">結束<input type="datetime-local" value={downloadEnd} onChange={event => setDownloadEnd(event.target.value)} /></label><button className="secondary-button" onClick={() => void download()} disabled={loading}><Download size={16} />{loading ? '讀取中…' : '下載我的 TXT'}</button><FileSpreadsheet size={22} /></div></div>{downloadError && <p className="download-error" role="alert">{downloadError}</p>}{loading && <p className="muted" role="status">正在讀取授權範圍內的雲端紀錄…</p>}{visibleRecords.length === 0 ? <EmptyState title="還沒有刷卡紀錄" detail="完成第一次刷卡後，紀錄會出現在這裡。" /> : <div className="simple-list">{visibleRecords.map(record => <div className="simple-row" key={record.id}><div className={`record-badge ${record.type}`}>{record.type === 'check_in' ? <ArrowDownToLine size={16} /> : <ArrowLeft size={16} />}</div><div><strong>{record.type === 'check_in' ? '上班刷卡' : '下班刷卡'}</strong><small>{formatTaipeiDate(record.punchedAt)} · {record.networkName}</small></div><time>{formatTaipeiDateTime(record.punchedAt)}</time></div>)}</div>}</section>
 }
 
 function AdminShell(props: {
-  data: DemoData; accessRole: UserRole; scopeDepartmentCode?: string; now: Date; lastSyncedAt: string | null; activeView: View; setActiveView: (value: View) => void; mobileNavOpen: boolean; setMobileNavOpen: (value: boolean) => void; logout: () => void; exportAttendance: (records: DemoData['records']) => void; networkDraft: string; setNetworkDraft: (value: string) => void; networkModeDraft: NetworkMode; setNetworkModeDraft: (value: NetworkMode) => void; adminIpExemptDraft: boolean; setAdminIpExemptDraft: (value: boolean) => void; saveNetworkSettings: () => Promise<boolean>; checkNetwork: () => Promise<NetworkCheckResult | null>; updateEmployee: (id: string, patch: EmployeePatch) => Promise<boolean>; toggleEmployeeActive: (id: string) => Promise<boolean>; importEmployees: (rows: string[][]) => Promise<boolean>; addAttendanceRecord: (input: { employeeId: string; type: AttendanceRecord['type']; punchedAt: string }) => Promise<boolean>; updateAttendanceRecord: (id: string, patch: { type: AttendanceRecord['type']; punchedAt: string }) => Promise<boolean>; addEmployee: (input: NewEmployee) => Promise<boolean>; addDepartment: (input: DepartmentDraft) => Promise<boolean>; updateDepartment: (id: string, patch: DepartmentPatch) => Promise<boolean>; updatePassword: (accountId: string, password: string) => Promise<boolean>; changeOwnPassword: (currentPassword: string, newPassword: string) => Promise<void>; saveAnnouncement: SaveAnnouncement; busyAction: BusyAction; toast: Toast | null
+  loadHistory: LoadHistory; data: DemoData; accessRole: UserRole; scopeDepartmentCode?: string; now: Date; lastSyncedAt: string | null; activeView: View; setActiveView: (value: View) => void; mobileNavOpen: boolean; setMobileNavOpen: (value: boolean) => void; logout: () => void; exportAttendance: ExportAttendance; networkDraft: string; setNetworkDraft: (value: string) => void; networkModeDraft: NetworkMode; setNetworkModeDraft: (value: NetworkMode) => void; adminIpExemptDraft: boolean; setAdminIpExemptDraft: (value: boolean) => void; saveNetworkSettings: () => Promise<boolean>; checkNetwork: () => Promise<NetworkCheckResult | null>; updateEmployee: (id: string, patch: EmployeePatch) => Promise<boolean>; toggleEmployeeActive: (id: string) => Promise<boolean>; importEmployees: (rows: string[][]) => Promise<boolean>; addAttendanceRecord: (input: { employeeId: string; type: AttendanceRecord['type']; punchedAt: string }) => Promise<boolean>; updateAttendanceRecord: (id: string, patch: { type: AttendanceRecord['type']; punchedAt: string }) => Promise<boolean>; addEmployee: (input: NewEmployee) => Promise<boolean>; addDepartment: (input: DepartmentDraft) => Promise<boolean>; updateDepartment: (id: string, patch: DepartmentPatch) => Promise<boolean>; updatePassword: (accountId: string, password: string) => Promise<boolean>; changeOwnPassword: (currentPassword: string, newPassword: string) => Promise<void>; saveAnnouncement: SaveAnnouncement; busyAction: BusyAction; toast: Toast | null
   employee?: Employee; handlePunch: (type: 'check_in' | 'check_out') => void; punchBusy: boolean; punchFeedback: Toast | null
 }) {
-  const { data, accessRole, scopeDepartmentCode, now, lastSyncedAt, activeView, setActiveView, mobileNavOpen, setMobileNavOpen, logout, exportAttendance, networkDraft, setNetworkDraft, networkModeDraft, setNetworkModeDraft, adminIpExemptDraft, setAdminIpExemptDraft, saveNetworkSettings, checkNetwork, updateEmployee, toggleEmployeeActive, importEmployees, addAttendanceRecord, updateAttendanceRecord, addEmployee, addDepartment, updateDepartment, updatePassword, changeOwnPassword, saveAnnouncement, busyAction, toast } = props
+  const { loadHistory, data, accessRole, scopeDepartmentCode, now, lastSyncedAt, activeView, setActiveView, mobileNavOpen, setMobileNavOpen, logout, exportAttendance, networkDraft, setNetworkDraft, networkModeDraft, setNetworkModeDraft, adminIpExemptDraft, setAdminIpExemptDraft, saveNetworkSettings, checkNetwork, updateEmployee, toggleEmployeeActive, importEmployees, addAttendanceRecord, updateAttendanceRecord, addEmployee, addDepartment, updateDepartment, updatePassword, changeOwnPassword, saveAnnouncement, busyAction, toast } = props
   const { employee, handlePunch, punchBusy, punchFeedback } = props
   const [query, setQuery] = useState('')
   const [dateFilter, setDateFilter] = useState<'today' | 'all'>('today')
@@ -795,7 +912,7 @@ function AdminShell(props: {
   const navItems = ([{ id: 'dashboard', label: '總覽', icon: SlidersHorizontal }, { id: 'attendance', label: accessRole === 'manager' ? '部門出勤' : '出勤紀錄', icon: CalendarDays }, { id: 'employees', label: '員工資料', icon: UsersRound }, { id: 'departments', label: '部門設定', icon: Building2 }, { id: 'settings', label: '系統設定', icon: Settings }, { id: 'announcement', label: '公告設定', icon: Megaphone }] as { id: View; label: string; icon: typeof Clock3 }[]).filter((item) => accessRole === 'admin' || accessRole === 'hr' ? true : item.id === 'dashboard' || item.id === 'attendance' || item.id === 'announcement')
   navItems.push({ id: 'clock', label: personalPunchTitle, icon: Clock3 }, { id: 'personal', label: '我的紀錄', icon: CalendarDays }, { id: 'password', label: '修改我的密碼', icon: KeyRound })
   const viewTitle = navItems.find((item) => item.id === activeView)?.label ?? '總覽'
-  return <div className="admin-app"><header className="admin-mobile-topbar"><button type="button" className="icon-button admin-menu-toggle" onClick={() => setMobileNavOpen(!mobileNavOpen)} aria-label="管理選單" aria-expanded={mobileNavOpen} aria-controls="admin-sidebar"><Menu size={20} /><span>管理選單</span></button><div className="brand-inline"><div className="brand-mark small">K</div><span>管理者後台</span></div><button className="icon-button" onClick={logout} aria-label="登出"><LogOut size={18} /></button></header><aside id="admin-sidebar" className={`admin-sidebar ${mobileNavOpen ? 'open' : ''}`}><div className="sidebar-brand"><div className="brand-mark">K</div><div><p>DAAN KIMPTON</p><strong>員工刷卡系統</strong></div></div><div className="sidebar-meta"><span className="eyebrow">ADMIN CONSOLE</span></div><nav className="sidebar-nav">{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={activeView === id ? 'active' : ''} onClick={() => { setActiveView(id); setMobileNavOpen(false) }}><Icon size={18} /><span>{label}</span>{activeView === id && <ChevronRight size={15} className="nav-arrow" />}</button>)}</nav><div className="sidebar-bottom"><div className="admin-profile"><div className="avatar admin-avatar">A</div><div><strong>管理者</strong><small>{accessRole === 'it' ? 'IT 管理員' : accessRole === 'hr' ? '人資主管' : accessRole === 'manager' ? '部門主管' : '系統管理員'}</small></div></div><button className="sidebar-logout" onClick={logout}><LogOut size={17} />登出</button></div></aside><main className="admin-main"><div className="admin-heading"><div><p className="eyebrow">{activeView === 'dashboard' ? 'AT A GLANCE' : 'ADMIN CONSOLE'}</p><h1>{viewTitle}</h1><p className="muted">{formatTaipeiDate(now.toISOString())} · 最後成功更新 {lastSyncedAt ? formatTaipeiDateTime(lastSyncedAt) : '尚未成功更新'}</p></div><div className="heading-actions"><div className="network-summary"><span className="status-dot" />{data.network.mode === 'test' ? '未限制 IP' : 'IP 限制已啟用'}</div></div></div><nav className="personal-quick-nav" aria-label="個人快捷功能"><button type="button" className={activeView === 'clock' ? 'active' : ''} aria-current={activeView === 'clock' ? 'page' : undefined} onClick={() => setActiveView('clock')}><Clock3 size={16} />{personalPunchTitle}</button><button type="button" className={activeView === 'personal' ? 'active' : ''} aria-current={activeView === 'personal' ? 'page' : undefined} onClick={() => setActiveView('personal')}><CalendarDays size={16} />我的紀錄</button><button type="button" className={activeView === 'password' ? 'active' : ''} aria-current={activeView === 'password' ? 'page' : undefined} onClick={() => setActiveView('password')}><KeyRound size={16} />修改我的密碼</button></nav>{activeView === 'announcement' && <AnnouncementPanel announcement={data.announcement} canEdit={['admin', 'hr', 'it'].includes(accessRole)} saving={busyAction !== null} onSave={saveAnnouncement} />}{activeView === 'dashboard' && <AdminDashboard data={data} todayRecords={todayRecords} activeEmployees={activeEmployees} checkedEmployeeIds={checkedEmployeeIds} onNavigate={setActiveView} accessRole={accessRole} canEditAnnouncement={['admin', 'hr', 'it'].includes(accessRole)} saveAnnouncement={saveAnnouncement} announcementBusy={busyAction !== null} />}{activeView === 'clock' && employee && <EmployeeDashboard employee={employee} data={data} now={now} lastSyncedAt={lastSyncedAt} didCheckIn={personalDidCheckIn} didCheckOut={personalDidCheckOut} handlePunch={handlePunch} punchBusy={punchBusy} punchFeedback={punchFeedback} saveAnnouncement={saveAnnouncement} canEditAnnouncement={['admin', 'hr', 'it'].includes(accessRole)} announcementBusy={busyAction !== null} />}{activeView === 'personal' && employee && <PersonalRecords records={personalRecords.slice(0, 6)} allRecords={personalRecords} exportAttendance={exportAttendance} />}{activeView === 'attendance' && <AttendanceAdmin data={data} records={visibleRecords} allScopedRecords={scopedRecords} query={query} setQuery={setQuery} dateFilter={dateFilter} setDateFilter={setDateFilter} addAttendanceRecord={addAttendanceRecord} updateAttendanceRecord={updateAttendanceRecord} canEditAttendance={accessRole === 'admin'} accessRole={accessRole} scopeDepartmentCode={scopeDepartmentCode} exportAttendance={exportAttendance} toggleEmployeeActive={toggleEmployeeActive} importEmployees={importEmployees} busyAction={busyAction} />}{activeView === 'employees' && (accessRole === 'admin' || accessRole === 'hr') && <EmployeeAdmin data={data} accessRole={accessRole} updateEmployee={updateEmployee} toggleEmployeeActive={toggleEmployeeActive} importEmployees={importEmployees} addEmployee={addEmployee} updatePassword={updatePassword} busyAction={busyAction} />}{activeView === 'departments' && (accessRole === 'admin' || accessRole === 'hr') && <DepartmentAdmin data={data} addDepartment={addDepartment} updateDepartment={updateDepartment} busyAction={busyAction} />}{activeView === 'settings' && (accessRole === 'admin' || accessRole === 'hr') && <SettingsAdmin readOnly={accessRole === 'hr'} data={data} networkDraft={networkDraft} setNetworkDraft={setNetworkDraft} networkModeDraft={networkModeDraft} setNetworkModeDraft={setNetworkModeDraft} adminIpExemptDraft={adminIpExemptDraft} setAdminIpExemptDraft={setAdminIpExemptDraft} saveNetworkSettings={saveNetworkSettings} checkNetwork={checkNetwork} updatePassword={updatePassword} busyAction={busyAction} />}{activeView === 'password' && employee && <ChangePasswordPanel key={employee.id} onChangePassword={changeOwnPassword} busy={busyAction !== null} />}</main>{toast && <ToastMessage toast={toast} />}</div>
+  return <div className="admin-app"><header className="admin-mobile-topbar"><button type="button" className="icon-button admin-menu-toggle" onClick={() => setMobileNavOpen(!mobileNavOpen)} aria-label="管理選單" aria-expanded={mobileNavOpen} aria-controls="admin-sidebar"><Menu size={20} /><span>管理選單</span></button><div className="brand-inline"><div className="brand-mark small">K</div><span>管理者後台</span></div><button className="icon-button" onClick={logout} aria-label="登出"><LogOut size={18} /></button></header><aside id="admin-sidebar" className={`admin-sidebar ${mobileNavOpen ? 'open' : ''}`}><div className="sidebar-brand"><div className="brand-mark">K</div><div><p>DAAN KIMPTON</p><strong>員工刷卡系統</strong></div></div><div className="sidebar-meta"><span className="eyebrow">ADMIN CONSOLE</span></div><nav className="sidebar-nav">{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={activeView === id ? 'active' : ''} onClick={() => { setActiveView(id); setMobileNavOpen(false) }}><Icon size={18} /><span>{label}</span>{activeView === id && <ChevronRight size={15} className="nav-arrow" />}</button>)}</nav><div className="sidebar-bottom"><div className="admin-profile"><div className="avatar admin-avatar">A</div><div><strong>管理者</strong><small>{accessRole === 'it' ? 'IT 管理員' : accessRole === 'hr' ? '人資主管' : accessRole === 'manager' ? '部門主管' : '系統管理員'}</small></div></div><button className="sidebar-logout" onClick={logout}><LogOut size={17} />登出</button></div></aside><main className="admin-main"><div className="admin-heading"><div><p className="eyebrow">{activeView === 'dashboard' ? 'AT A GLANCE' : 'ADMIN CONSOLE'}</p><h1>{viewTitle}</h1><p className="muted">{formatTaipeiDate(now.toISOString())} · 最後成功更新 {lastSyncedAt ? formatTaipeiDateTime(lastSyncedAt) : '尚未成功更新'}</p></div><div className="heading-actions"><div className="network-summary"><span className="status-dot" />{data.network.mode === 'test' ? '未限制 IP' : 'IP 限制已啟用'}</div></div></div><nav className="personal-quick-nav" aria-label="個人快捷功能"><button type="button" className={activeView === 'clock' ? 'active' : ''} aria-current={activeView === 'clock' ? 'page' : undefined} onClick={() => setActiveView('clock')}><Clock3 size={16} />{personalPunchTitle}</button><button type="button" className={activeView === 'personal' ? 'active' : ''} aria-current={activeView === 'personal' ? 'page' : undefined} onClick={() => setActiveView('personal')}><CalendarDays size={16} />我的紀錄</button><button type="button" className={activeView === 'password' ? 'active' : ''} aria-current={activeView === 'password' ? 'page' : undefined} onClick={() => setActiveView('password')}><KeyRound size={16} />修改我的密碼</button></nav>{activeView === 'announcement' && <AnnouncementPanel announcement={data.announcement} canEdit={['admin', 'hr', 'it'].includes(accessRole)} saving={busyAction !== null} onSave={saveAnnouncement} />}{activeView === 'dashboard' && <AdminDashboard data={data} todayRecords={todayRecords} activeEmployees={activeEmployees} checkedEmployeeIds={checkedEmployeeIds} onNavigate={setActiveView} accessRole={accessRole} canEditAnnouncement={['admin', 'hr', 'it'].includes(accessRole)} saveAnnouncement={saveAnnouncement} announcementBusy={busyAction !== null} />}{activeView === 'clock' && employee && <EmployeeDashboard employee={employee} data={data} now={now} lastSyncedAt={lastSyncedAt} didCheckIn={personalDidCheckIn} didCheckOut={personalDidCheckOut} handlePunch={handlePunch} punchBusy={punchBusy} punchFeedback={punchFeedback} saveAnnouncement={saveAnnouncement} canEditAnnouncement={['admin', 'hr', 'it'].includes(accessRole)} announcementBusy={busyAction !== null} />}{activeView === 'personal' && employee && <PersonalRecords loadHistory={loadHistory} records={personalRecords.slice(0, 6)} allRecords={personalRecords} exportAttendance={exportAttendance} />}{activeView === 'attendance' && <AttendanceAdmin loadHistory={loadHistory} data={data} records={visibleRecords} allScopedRecords={scopedRecords} query={query} setQuery={setQuery} dateFilter={dateFilter} setDateFilter={setDateFilter} addAttendanceRecord={addAttendanceRecord} updateAttendanceRecord={updateAttendanceRecord} canEditAttendance={accessRole === 'admin'} accessRole={accessRole} scopeDepartmentCode={scopeDepartmentCode} exportAttendance={exportAttendance} toggleEmployeeActive={toggleEmployeeActive} importEmployees={importEmployees} busyAction={busyAction} />}{activeView === 'employees' && (accessRole === 'admin' || accessRole === 'hr') && <EmployeeAdmin data={data} accessRole={accessRole} updateEmployee={updateEmployee} toggleEmployeeActive={toggleEmployeeActive} importEmployees={importEmployees} addEmployee={addEmployee} updatePassword={updatePassword} busyAction={busyAction} />}{activeView === 'departments' && (accessRole === 'admin' || accessRole === 'hr') && <DepartmentAdmin data={data} addDepartment={addDepartment} updateDepartment={updateDepartment} busyAction={busyAction} />}{activeView === 'settings' && (accessRole === 'admin' || accessRole === 'hr') && <SettingsAdmin readOnly={accessRole === 'hr'} data={data} networkDraft={networkDraft} setNetworkDraft={setNetworkDraft} networkModeDraft={networkModeDraft} setNetworkModeDraft={setNetworkModeDraft} adminIpExemptDraft={adminIpExemptDraft} setAdminIpExemptDraft={setAdminIpExemptDraft} saveNetworkSettings={saveNetworkSettings} checkNetwork={checkNetwork} updatePassword={updatePassword} busyAction={busyAction} />}{activeView === 'password' && employee && <ChangePasswordPanel key={employee.id} onChangePassword={changeOwnPassword} busy={busyAction !== null} />}</main>{toast && <ToastMessage toast={toast} />}</div>
 }
 
 function AdminDashboard({ data, todayRecords, activeEmployees, checkedEmployeeIds, onNavigate, accessRole, canEditAnnouncement, saveAnnouncement, announcementBusy }: { data: DemoData; todayRecords: DemoData['records']; activeEmployees: Employee[]; checkedEmployeeIds: Set<string>; onNavigate: (view: View) => void; accessRole: UserRole; canEditAnnouncement: boolean; saveAnnouncement: SaveAnnouncement; announcementBusy: boolean }) {
@@ -806,7 +923,25 @@ function AdminDashboard({ data, todayRecords, activeEmployees, checkedEmployeeId
 
 function MetricCard({ label, value, detail, icon, warning = false }: { label: string; value: string | number; detail: string; icon: ReactNode; warning?: boolean }) { return <div className={`metric-card ${warning ? 'warning' : ''}`}><div className="metric-top"><span>{label}</span><span className="metric-icon">{icon}</span></div><strong>{value}</strong><small>{detail}</small></div> }
 
-function AttendanceAdmin({ data, records, allScopedRecords, query, setQuery, dateFilter, setDateFilter, addAttendanceRecord, updateAttendanceRecord, canEditAttendance, accessRole, scopeDepartmentCode, exportAttendance, toggleEmployeeActive, importEmployees, busyAction }: { data: DemoData; records: DemoData['records']; allScopedRecords: DemoData['records']; query: string; setQuery: (value: string) => void; dateFilter: 'today' | 'all'; setDateFilter: (value: 'today' | 'all') => void; addAttendanceRecord: (input: { employeeId: string; type: AttendanceRecord['type']; punchedAt: string }) => Promise<boolean>; updateAttendanceRecord: (id: string, patch: { type: AttendanceRecord['type']; punchedAt: string }) => Promise<boolean>; canEditAttendance: boolean; accessRole: UserRole; scopeDepartmentCode?: string; exportAttendance: (records: DemoData['records']) => void; toggleEmployeeActive: (id: string) => Promise<boolean>; importEmployees: (rows: string[][]) => Promise<boolean>; busyAction: BusyAction }) {
+function AttendanceAdmin({ loadHistory, data, records: backgroundRecords, query, setQuery, dateFilter, setDateFilter, addAttendanceRecord, updateAttendanceRecord, canEditAttendance, accessRole, scopeDepartmentCode, exportAttendance, toggleEmployeeActive, importEmployees, busyAction }: { loadHistory: LoadHistory; data: DemoData; records: DemoData['records']; allScopedRecords: DemoData['records']; query: string; setQuery: (value: string) => void; dateFilter: 'today' | 'all'; setDateFilter: (value: 'today' | 'all') => void; addAttendanceRecord: (input: { employeeId: string; type: AttendanceRecord['type']; punchedAt: string }) => Promise<boolean>; updateAttendanceRecord: (id: string, patch: { type: AttendanceRecord['type']; punchedAt: string }) => Promise<boolean>; canEditAttendance: boolean; accessRole: UserRole; scopeDepartmentCode?: string; exportAttendance: ExportAttendance; toggleEmployeeActive: (id: string) => Promise<boolean>; importEmployees: (rows: string[][]) => Promise<boolean>; busyAction: BusyAction }) {
+  const [history, setHistory] = useState<HistoryReply | null>(null)
+  const [historyBusy, setHistoryBusy] = useState(false)
+  const mounted = useRef(true)
+  const historyRequestGeneration = useRef(0)
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; historyRequestGeneration.current += 1 } }, [])
+  useEffect(() => { if (dateFilter === 'all') void readHistory({}) }, [dateFilter])
+  async function readHistory(range: HistoryQuery) {
+    const requestId = ++historyRequestGeneration.current
+    setHistoryBusy(true)
+    setDownloadError('')
+    try {
+      const result = await loadHistory(range)
+      if (mounted.current && requestId === historyRequestGeneration.current) setHistory(result)
+    } catch (error) { if (mounted.current && requestId === historyRequestGeneration.current) setDownloadError(errorText(error, '歷史讀取失敗，未顯示不完整紀錄。')) }
+    finally { if (mounted.current && requestId === historyRequestGeneration.current) setHistoryBusy(false) }
+  }
+  const records = dateFilter === 'all' ? (history?.records ?? []).filter(record => { const person = history?.employees.find(item => item.id === record.employeeId); return !query || [person?.employeeNo, person?.name, person?.department].some(value => value?.toLowerCase().includes(query.toLowerCase())) }) : backgroundRecords
+  const displayEmployees = dateFilter === 'all' ? history?.employees ?? data.employees : data.employees
   const [adding, setAdding] = useState(false)
   const [employeeId, setEmployeeId] = useState(data.employees.find((employee) => employee.active)?.id ?? '')
   const [type, setType] = useState<AttendanceRecord['type']>('check_in')
@@ -822,12 +957,29 @@ function AttendanceAdmin({ data, records, allScopedRecords, query, setQuery, dat
   const [formError, setFormError] = useState('')
   const [downloadError, setDownloadError] = useState('')
   const allowedEmployees = data.employees.filter((employee) => accessRole !== 'manager' || employee.departmentCode === scopeDepartmentCode)
-  const downloadableRecords = allScopedRecords.filter((record) => { const timestamp = new Date(record.punchedAt).getTime(); const employee = data.employees.find((item) => item.id === record.employeeId); if (downloadStart) { const start = taipeiInputToIso(downloadStart); if (!start || timestamp < new Date(start).getTime()) return false } if (downloadEnd) { const end = taipeiInputToIso(downloadEnd); if (!end || timestamp > new Date(end).getTime()) return false } if (downloadScope === 'employee') return record.employeeId === downloadEmployee; if (downloadScope === 'department') return employee?.departmentCode === (accessRole === 'manager' ? scopeDepartmentCode : downloadDepartment); return true })
-  function submit(event: FormEvent) { event.preventDefault(); const iso = taipeiInputToIso(punchedAt); if (!iso) { setFormError('請輸入有效的台北日期時間。'); return } setFormError(''); void addAttendanceRecord({ employeeId, type, punchedAt: iso }).then((ok) => { if (ok) setAdding(false) }) }
+
+  function submit(event: FormEvent) { event.preventDefault(); const iso = taipeiInputToIso(punchedAt); if (!iso) { setFormError('請輸入有效的台北日期時間。'); return } setFormError(''); void addAttendanceRecord({ employeeId, type, punchedAt: iso }).then((ok) => { if (ok) { setAdding(false); if (dateFilter === 'all') void readHistory({}) } }) }
   function beginEdit(record: AttendanceRecord) { setEditingId(record.id); setEditType(record.type); setEditTime(isoToTaipeiInput(record.punchedAt)); setFormError('') }
-  function saveEdit(record: AttendanceRecord) { const iso = taipeiInputToIso(editTime); if (!iso) { setFormError('請輸入有效的台北日期時間。'); return } setFormError(''); void updateAttendanceRecord(record.id, { type: editType, punchedAt: iso }).then((ok) => { if (ok) setEditingId(null) }) }
-  function download() { const start = downloadStart ? taipeiInputToIso(downloadStart) : null; const end = downloadEnd ? taipeiInputToIso(downloadEnd) : null; if ((downloadStart && !start) || (downloadEnd && !end)) { setDownloadError('請輸入有效的台北日期時間。'); return } if (start && end && new Date(start).getTime() > new Date(end).getTime()) { setDownloadError('開始時間不可晚於結束時間。'); return } if (downloadScope === 'employee' && !downloadEmployee) { setDownloadError('請選擇要下載的員工。'); return } setDownloadError(''); exportAttendance(downloadableRecords) }
-  return <section className="content-card table-card"><div className="filter-bar"><div className="search-field"><Search size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜尋姓名、員工編號或部門" /></div><div className="filter-tabs"><button className={dateFilter === 'today' ? 'active' : ''} onClick={() => setDateFilter('today')}>今天</button><button className={dateFilter === 'all' ? 'active' : ''} onClick={() => setDateFilter('all')}>全部紀錄</button></div><select className="table-input table-select" value={downloadScope} onChange={(event) => setDownloadScope(event.target.value as typeof downloadScope)}><option value="all">下載：全部授權紀錄</option><option value="department">下載：部門</option><option value="employee">下載：個人</option></select>{downloadScope === 'department' && accessRole !== 'manager' && <select className="table-input table-select" value={downloadDepartment} onChange={(event) => setDownloadDepartment(event.target.value)}><option value="">選擇部門</option>{data.departments.filter((department) => department.active).map((department) => <option key={department.id} value={department.code}>{department.code}｜{department.name}</option>)}</select>}{downloadScope === 'employee' && <select className="table-input table-select" value={downloadEmployee} onChange={(event) => setDownloadEmployee(event.target.value)}><option value="">選擇人員</option>{allowedEmployees.map((employee) => <option key={employee.id} value={employee.id}>{employee.employeeNo}｜{employee.name}</option>)}</select>}<label className="download-time-field">開始<input type="datetime-local" value={downloadStart} onChange={(event) => setDownloadStart(event.target.value)} /></label><label className="download-time-field">結束<input type="datetime-local" value={downloadEnd} onChange={(event) => setDownloadEnd(event.target.value)} /></label><button className="secondary-button" onClick={download} disabled={busyAction !== null}><Download size={16} />下載 TXT</button>{canEditAttendance && <button className="primary-button" onClick={() => setAdding((value) => !value)} disabled={busyAction !== null}>{adding ? <X size={16} /> : <Plus size={16} />}{adding ? '取消補登' : '新增刷卡時間'}</button>}</div>{downloadError && <p className="download-error">{downloadError}</p>}{formError && <p className="form-error">{formError}</p>}{accessRole === 'it' && <ITTools data={data} importEmployees={importEmployees} toggleEmployeeActive={toggleEmployeeActive} busyAction={busyAction} />}{canEditAttendance && adding && <form className="employee-add-form" onSubmit={submit}><label><span>員工</span><select value={employeeId} onChange={(event) => setEmployeeId(event.target.value)}>{data.employees.filter((employee) => employee.active).map((employee) => <option key={employee.id} value={employee.id}>{employee.employeeNo}｜{employee.name}</option>)}</select></label><label><span>類型</span><select value={type} onChange={(event) => setType(event.target.value as AttendanceRecord['type'])}><option value="check_in">F1｜上班</option><option value="check_out">F2｜下班</option></select></label><label><span>刷卡時間</span><input type="datetime-local" value={punchedAt} onChange={(event) => setPunchedAt(event.target.value)} /></label><button className="primary-button form-submit" type="submit" disabled={busyAction !== null}><Check size={16} />儲存補登</button></form>}<div className="table-wrap"><table><thead><tr><th>員工</th><th>部門／職稱</th><th>刷卡類型</th><th>刷卡時間</th><th>來源網路</th><th>狀態</th>{canEditAttendance && <th>操作</th>}</tr></thead><tbody>{records.length === 0 ? <tr><td colSpan={canEditAttendance ? 7 : 6}><EmptyState title="找不到符合條件的紀錄" detail="換個關鍵字或日期範圍再試試。" /></td></tr> : records.map((record) => { const employee = data.employees.find((item) => item.id === record.employeeId); const editing = editingId === record.id; return <tr key={record.id}><td><div className="table-person"><div className="avatar tiny">{employee?.name.slice(0, 1)}</div><div><strong>{employee?.name}</strong><small>{employee?.employeeNo}</small></div></div></td><td><div className="cell-stack"><span>{employee?.department}</span><small>{employee?.title}</small></div></td><td>{canEditAttendance && editing ? <select className="table-input table-select" value={editType} onChange={(event) => setEditType(event.target.value as AttendanceRecord['type'])}><option value="check_in">F1｜上班</option><option value="check_out">F2｜下班</option></select> : <span className={`record-type ${record.type}`}>{record.type === 'check_in' ? 'F1｜上班' : 'F2｜下班'}</span>}</td><td>{canEditAttendance && editing ? <input className="table-input" type="datetime-local" value={editTime} onChange={(event) => setEditTime(event.target.value)} /> : formatTaipeiDateTime(record.punchedAt)}</td><td><div className="network-cell">{record.networkName && <><Wifi size={14} />{record.networkName}</>}<small>{record.ip}</small></div></td><td><span className="tag success">正常</span></td>{canEditAttendance && <td>{editing ? <><button className="table-action-button" onClick={() => saveEdit(record)} disabled={busyAction !== null}><Check size={14} />儲存</button><button className="table-action-button" onClick={() => setEditingId(null)} disabled={busyAction !== null}><X size={14} />取消</button></> : <button className="table-action-button" onClick={() => beginEdit(record)} disabled={busyAction !== null}><Pencil size={14} />編輯</button>}</td>}</tr> })}</tbody></table></div><div className="table-footer"><span>共 {records.length} 筆畫面紀錄</span><span>下載範圍只依授權範圍、下載條件與時間區間，不受畫面今天／搜尋條件限制</span></div></section>
+  function saveEdit(record: AttendanceRecord) { const iso = taipeiInputToIso(editTime); if (!iso) { setFormError('請輸入有效的台北日期時間。'); return } setFormError(''); void updateAttendanceRecord(record.id, { type: editType, punchedAt: iso }).then((ok) => { if (ok) { setEditingId(null); if (dateFilter === 'all') void readHistory({}) } }) }
+  async function download() {
+    const start = downloadStart ? taipeiInputToIso(downloadStart) : null
+    const end = downloadEnd ? taipeiInputToIso(downloadEnd) : null
+    if ((downloadStart && !start) || (downloadEnd && !end)) { setDownloadError('請輸入有效的台北日期時間。'); return }
+    if (start && end && new Date(start).getTime() > new Date(end).getTime()) { setDownloadError('開始時間不可晚於結束時間。'); return }
+    if (downloadScope === 'employee' && !downloadEmployee) { setDownloadError('請選擇要下載的員工。'); return }
+    if (downloadScope === 'department' && !(accessRole === 'manager' ? scopeDepartmentCode : downloadDepartment)) { setDownloadError('請選擇要下載的部門。'); return }
+    setDownloadError('')
+    setHistoryBusy(true)
+    try {
+      const result = await loadHistory({ start: start ?? undefined, end: end ?? undefined,
+        employeeId: downloadScope === 'employee' ? downloadEmployee : undefined,
+        departmentCode: downloadScope === 'department' ? (accessRole === 'manager' ? scopeDepartmentCode : downloadDepartment) : undefined })
+      if (mounted.current) exportAttendance(result.records, result.employees)
+    } catch (error) { if (mounted.current) setDownloadError(errorText(error, '下載讀取失敗；未產生不完整檔案。')) }
+    finally { if (mounted.current) setHistoryBusy(false) }
+  }
+
+  return <section className="content-card table-card"><div className="filter-bar"><div className="search-field"><Search size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜尋姓名、員工編號或部門" /></div><div className="filter-tabs"><button className={dateFilter === 'today' ? 'active' : ''} onClick={() => setDateFilter('today')}>今天</button><button className={dateFilter === 'all' ? 'active' : ''} onClick={() => setDateFilter('all')}>全部紀錄</button></div><select className="table-input table-select" value={downloadScope} onChange={(event) => setDownloadScope(event.target.value as typeof downloadScope)}><option value="all">下載：全部授權紀錄</option><option value="department">下載：部門</option><option value="employee">下載：個人</option></select>{downloadScope === 'department' && accessRole !== 'manager' && <select className="table-input table-select" value={downloadDepartment} onChange={(event) => setDownloadDepartment(event.target.value)}><option value="">選擇部門</option>{data.departments.filter((department) => department.active).map((department) => <option key={department.id} value={department.code}>{department.code}｜{department.name}</option>)}</select>}{downloadScope === 'employee' && <select className="table-input table-select" value={downloadEmployee} onChange={(event) => setDownloadEmployee(event.target.value)}><option value="">選擇人員</option>{allowedEmployees.map((employee) => <option key={employee.id} value={employee.id}>{employee.employeeNo}｜{employee.name}</option>)}</select>}<label className="download-time-field">開始<input type="datetime-local" value={downloadStart} onChange={(event) => setDownloadStart(event.target.value)} /></label><label className="download-time-field">結束<input type="datetime-local" value={downloadEnd} onChange={(event) => setDownloadEnd(event.target.value)} /></label><button className="secondary-button" onClick={() => void download()} disabled={busyAction !== null || historyBusy}><Download size={16} />{historyBusy ? '讀取中…' : '下載 TXT'}</button>{canEditAttendance && <button className="primary-button" onClick={() => setAdding((value) => !value)} disabled={busyAction !== null}>{adding ? <X size={16} /> : <Plus size={16} />}{adding ? '取消補登' : '新增刷卡時間'}</button>}</div>{dateFilter === 'all' && <p className="cloud-snapshot-note">歷史為開頁時快照，其他裝置更新不自動重抓全部歷史。<button className="text-button" disabled={historyBusy} onClick={() => void readHistory({})}>重新查詢全部授權歷史</button></p>}{historyBusy && <p className="muted" role="status">正在依目前權限讀取歷史…</p>}{downloadError && <p className="download-error">{downloadError}</p>}{formError && <p className="form-error">{formError}</p>}{accessRole === 'it' && <ITTools data={data} importEmployees={importEmployees} toggleEmployeeActive={toggleEmployeeActive} busyAction={busyAction} />}{canEditAttendance && adding && <form className="employee-add-form" onSubmit={submit}><label><span>員工</span><select value={employeeId} onChange={(event) => setEmployeeId(event.target.value)}>{data.employees.filter((employee) => employee.active).map((employee) => <option key={employee.id} value={employee.id}>{employee.employeeNo}｜{employee.name}</option>)}</select></label><label><span>類型</span><select value={type} onChange={(event) => setType(event.target.value as AttendanceRecord['type'])}><option value="check_in">F1｜上班</option><option value="check_out">F2｜下班</option></select></label><label><span>刷卡時間</span><input type="datetime-local" value={punchedAt} onChange={(event) => setPunchedAt(event.target.value)} /></label><button className="primary-button form-submit" type="submit" disabled={busyAction !== null}><Check size={16} />儲存補登</button></form>}<div className="table-wrap"><table><thead><tr><th>員工</th><th>部門／職稱</th><th>刷卡類型</th><th>刷卡時間</th><th>來源網路</th><th>狀態</th>{canEditAttendance && <th>操作</th>}</tr></thead><tbody>{records.length === 0 ? <tr><td colSpan={canEditAttendance ? 7 : 6}><EmptyState title="找不到符合條件的紀錄" detail="換個關鍵字或日期範圍再試試。" /></td></tr> : records.map((record) => { const employee = displayEmployees.find((item) => item.id === record.employeeId); const editing = editingId === record.id; return <tr key={record.id}><td><div className="table-person"><div className="avatar tiny">{employee?.name.slice(0, 1)}</div><div><strong>{employee?.name}</strong><small>{employee?.employeeNo}</small></div></div></td><td><div className="cell-stack"><span>{employee?.department}</span><small>{employee?.title}</small></div></td><td>{canEditAttendance && editing ? <select className="table-input table-select" value={editType} onChange={(event) => setEditType(event.target.value as AttendanceRecord['type'])}><option value="check_in">F1｜上班</option><option value="check_out">F2｜下班</option></select> : <span className={`record-type ${record.type}`}>{record.type === 'check_in' ? 'F1｜上班' : 'F2｜下班'}</span>}</td><td>{canEditAttendance && editing ? <input className="table-input" type="datetime-local" value={editTime} onChange={(event) => setEditTime(event.target.value)} /> : formatTaipeiDateTime(record.punchedAt)}</td><td><div className="network-cell">{record.networkName && <><Wifi size={14} />{record.networkName}</>}<small>{record.ip}</small></div></td><td><span className="tag success">正常</span></td>{canEditAttendance && <td>{editing ? <><button className="table-action-button" onClick={() => saveEdit(record)} disabled={busyAction !== null}><Check size={14} />儲存</button><button className="table-action-button" onClick={() => setEditingId(null)} disabled={busyAction !== null}><X size={14} />取消</button></> : <button className="table-action-button" onClick={() => beginEdit(record)} disabled={busyAction !== null}><Pencil size={14} />編輯</button>}</td>}</tr> })}</tbody></table></div><div className="table-footer"><span>共 {records.length} 筆畫面紀錄</span><span>下載範圍只依授權範圍、下載條件與時間區間，不受畫面今天／搜尋條件限制</span></div></section>
 }
 
 function ITTools({ data, importEmployees, toggleEmployeeActive, busyAction }: { data: DemoData; importEmployees: (rows: string[][]) => Promise<boolean>; toggleEmployeeActive: (id: string) => Promise<boolean>; busyAction: BusyAction }) {
@@ -1026,3 +1178,7 @@ function EmptyState({ title, detail }: { title: string; detail: string }) { retu
 function ToastMessage({ toast }: { toast: Toast }) { return <div className={`toast ${toast.tone}`}><span className="toast-icon">{toast.tone === 'success' ? <Check size={15} /> : toast.tone === 'error' ? <X size={15} /> : <CircleAlert size={15} />}</span>{toast.message}</div> }
 
 export default App
+
+function SyncStatus({ status, lastSyncedAt }: { status: string; lastSyncedAt: string | null }) {
+  return <div className="global-sync-status" role="status" aria-live="polite"><span>{status}</span><span>最後成功同步：{lastSyncedAt ? formatTaipeiTime(lastSyncedAt) : '尚未完成'}</span></div>
+}

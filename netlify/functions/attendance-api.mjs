@@ -1,13 +1,13 @@
 import { createClient } from '@supabase/supabase-js'
 import { BlockList, isIP } from 'node:net'
 import { handleOwnPasswordChange } from '../lib/self-password.mjs'
+import { fetchPunchRecord, handleHistoryQuery, handleSyncRead, loadBootstrapSnapshot } from '../lib/sync-api.mjs'
 
 const AUTH_EMAIL_DOMAIN = 'checkin.kimptondaan.local'
 const DEFAULT_PASSWORD = '00000000'
 const LONG_BAN = '876000h'
 const VALID_ROLES = new Set(['employee', 'manager', 'hr', 'it', 'admin'])
 const VALID_ATTENDANCE_TYPES = new Set(['check_in', 'check_out'])
-const ZERO_UUID = '00000000-0000-0000-0000-000000000000'
 
 const response = (body, status = 200) => new Response(JSON.stringify(body), {
   status,
@@ -150,147 +150,6 @@ function trustedClientIp(context) {
   return isIP(ip || '') ? ip : null
 }
 
-async function loadNetwork(db) {
-  const [{ data: settings, error: settingsError }, { data: networks, error: networkError }] = await Promise.all([
-    db.from('system_settings').select('id, network_mode, admin_ip_exempt, admin_exempt_profile_id, updated_at').eq('id', 1).maybeSingle(),
-    db.from('allowed_networks').select('id, network').eq('is_active', true).order('id'),
-  ])
-  if (settingsError || networkError || !settings) throw fail('公司網路設定讀取失敗。')
-  return {
-    mode: settings.network_mode === 'strict' ? 'strict' : 'test',
-    adminIpExempt: settings.admin_ip_exempt === true,
-    updatedAt: settings.updated_at,
-    networks: networks || [],
-  }
-}
-
-async function loadSnapshot(db, profile) {
-  const globalRole = ['admin', 'hr', 'it'].includes(profile.role)
-  const [employees, departments, network, announcement] = await Promise.all([
-    allRows(() => {
-      let query = db
-        .from('profiles')
-        .select('id, employee_no, full_name, department_id, job_title, role, is_active')
-        .order('id')
-      if (!globalRole) {
-        query = profile.role === 'manager' && profile.department_id
-          ? query.eq('department_id', profile.department_id)
-          : query.eq('id', profile.id)
-      }
-      return query
-    }),
-    allRows(() => {
-      let query = db
-        .from('departments')
-        .select('id, code, name, manager_name, manager_id, is_active')
-        .order('id')
-      if (!globalRole) {
-        query = profile.department_id
-          ? query.eq('id', profile.department_id)
-          : query.eq('id', ZERO_UUID)
-      }
-      return query
-    }),
-    loadNetwork(db),
-    loadAnnouncement(db),
-  ])
-
-  const managerIds = [...new Set(departments.map((department) => department.manager_id).filter(isUuid))]
-  const [managerResult, records] = await Promise.all([
-    managerIds.length
-      ? db.from('profiles').select('id, full_name').in('id', managerIds).order('id')
-      : Promise.resolve({ data: [], error: null }),
-    allRows(() => {
-      let query = db
-        .from('attendance_records')
-        .select('id, employee_id, attendance_type, punched_at, client_ip, status, note, matched_network_id, user_agent')
-        .order('punched_at', { ascending: false })
-        .order('id')
-      if (!globalRole) {
-        const ids = employees.map((employee) => employee.id)
-        query = ids.length ? query.in('employee_id', ids) : query.eq('employee_id', ZERO_UUID)
-      }
-      return query
-    }),
-  ])
-  if (managerResult.error) throw fail('部門主管資料讀取失敗。')
-  const managerMap = new Map((managerResult.data || []).map((manager) => [manager.id, manager]))
-  const departmentMap = new Map(departments.map((department) => [department.id, department]))
-
-  const employeeSnapshot = employees.map((employee) => {
-    const department = departmentMap.get(employee.department_id)
-    const base = {
-      id: employee.id,
-      employeeNo: employee.employee_no,
-      name: employee.full_name,
-      department: department?.name || '',
-      departmentCode: department?.code || '',
-      active: employee.is_active,
-    }
-    // IT needs directory/export/activation fields only; do not expose titles or roles.
-    if (profile.role === 'it') return {
-      ...base, title: '', ...(employee.id === profile.id ? { accessRole: 'it' } : {}),
-    }
-    return { ...base, title: employee.job_title || '', accessRole: employee.role }
-  })
-
-  const departmentSnapshot = departments.map((department) => {
-    const linkedManager = managerMap.get(department.manager_id)
-    const manager = linkedManager?.full_name || department.manager_name || ''
-    return {
-      id: department.id,
-      code: department.code,
-      name: department.name,
-      manager: profile.role === 'it' ? '' : manager,
-      ...(department.manager_id && profile.role !== 'it' ? { managerId: department.manager_id } : {}),
-      active: department.is_active,
-    }
-  })
-
-  return {
-    employees: employeeSnapshot,
-    departments: departmentSnapshot,
-    announcement,
-    records: records.map((record) => ({
-      id: record.id,
-      employeeId: record.employee_id,
-      type: record.attendance_type,
-      punchedAt: record.punched_at,
-      ip: record.client_ip || '',
-      networkName: record.user_agent === '管理者補登' || record.status === 'manual'
-        ? ''
-        : (network.mode === 'strict' && record.note === 'ADMIN_IP_EXEMPT'
-          ? '管理者 IP 例外'
-          : (record.matched_network_id ? '公司允許網路' : '未限制網路')),
-      // Manual API records are intentionally returned as normal accepted records.
-      status: record.status === 'rejected' ? 'rejected' : 'accepted',
-    })),
-    adminPassword: '',
-    network: {
-      mode: network.mode,
-      // Test-mode values are retained as an admin/HR-only draft; other roles never
-      // receive the whitelist, even though they can see the current mode.
-      allowedIps: ['admin', 'hr'].includes(profile.role) ? network.networks.map((item) => item.network) : [],
-      ...(['admin', 'hr'].includes(profile.role) ? { adminIpExempt: network.adminIpExempt } : {}),
-      updatedAt: network.updatedAt,
-    },
-  }
-}
-
-const UNAVAILABLE_ANNOUNCEMENT = { format: 'text', items: [], version: 0, updatedAt: null, available: false }
-
-async function loadAnnouncement(db) {
-  const { data, error } = await db.from('staff_announcement')
-    .select('format, items, version, updated_at').eq('id', 1).maybeSingle()
-  if (error) {
-    // Keep attendance and login working during the additive migration rollout.
-    if (['42P01', 'PGRST205'].includes(error.code)) return { ...UNAVAILABLE_ANNOUNCEMENT }
-    throw fail('公告讀取失敗，請稍後重試。', 503)
-  }
-  if (!data) return { ...UNAVAILABLE_ANNOUNCEMENT }
-  return { format: data.format, items: data.items, version: data.version, updatedAt: data.updated_at, available: true }
-}
-
 export function validateAnnouncement(input) {
   if (!['text', 'bullets'].includes(input?.format) || !Array.isArray(input.items)
     || !Number.isInteger(input.expectedVersion) || input.expectedVersion < 0) {
@@ -345,7 +204,12 @@ async function handlePunch(db, profile, input, context, request) {
     p_client_ip: ip,
     p_user_agent: request.headers.get('user-agent')?.slice(0, 512) || '',
   }, '刷卡未儲存成功，請稍後重新操作。')
-  return { ok: true, recordId: result.id }
+  const record = await fetchPunchRecord(db, profile, result.id)
+  return {
+    ok: true,
+    recordId: result.id,
+    ...(record ? { record } : { warning: '刷卡已儲存；即時紀錄載入未完成，請重新整理後確認。' }),
+  }
 }
 
 function assertManagementRole(profile, roles, message = '目前帳號沒有執行此操作的權限。') {
@@ -711,7 +575,7 @@ async function handleNetworkSave(db, profile, payload) {
 export default async function handler(request, context) {
   try {
     const { db, profile, user } = await authenticate(request)
-    if (request.method === 'GET') return response(await loadSnapshot(db, profile))
+    if (request.method === 'GET') return response(await loadBootstrapSnapshot(db, profile))
     if (request.method !== 'POST') return response({ message: '不支援的操作。' }, 405)
     const input = await request.json().catch(() => { throw fail('請求內容不正確。', 400) })
     if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.action !== 'string') {
@@ -719,6 +583,8 @@ export default async function handler(request, context) {
     }
     switch (input.action) {
       case 'punch': return response(await handlePunch(db, profile, input, context, request))
+      case 'sync.read': return response(await handleSyncRead(db, profile, input))
+      case 'history.query': return response(await handleHistoryQuery(db, profile, input))
       case 'employee.create': return response(await handleEmployeeCreate(db, profile, input))
       case 'employee.update': return response(await handleEmployeeUpdate(db, profile, input))
       case 'employee.active': return response(await handleEmployeeActive(db, profile, input))

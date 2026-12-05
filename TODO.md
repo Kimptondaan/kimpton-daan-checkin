@@ -184,3 +184,13 @@
 - [x] `pnpm run build`、差異空白檢查與 15 組五角色／英文／中文／HTML 特殊字元的實際頁面外框 SSR 渲染測試通過；不連線讀寫正式資料，姓名採 React 純文字輸出。
 - [x] GitHub 登入恢復後，已將本次程式與驗證測試快轉推送至 `Kimptondaan/kimpton-daan-checkin` 的 `main`（最終 commit `203c11e`；功能程式碼 commit `86681f4`）。
 - [x] Netlify 生產環境自動發布 `main@203c11e` 完成並標記 Published（23 秒）；正式網址首頁確認可載入：`https://lambent-chimera-9ae4a2.netlify.app/`。
+
+## 2026-12-04 事件觸發同步與低用量
+
+- [x] 打卡者本人維持立即確認：只有伺服器確認成功寫入後顯示成功並立即更新當下裝置的紀錄與上／下班狀態，不等待Realtime或5分鐘輪詢；寫入成功但刷新失敗時明確說明已儲存、不需要重刷。App 實際呼叫共用打卡控制器；mock 驗證伺服器紀錄及時間先更新，再等待補同步。
+- [x] 同步改為輕量版本／變更區塊API：每次重新驗證登入、啟用及部門權限；只有出勤、員工權限、部門或公告真的變更才讀取對應區塊。完整歷史在查詢／匯出頁按需讀取，一般員工僅本人，主管僅自己部門，HR／IT／Admin維持各自原有權限。未變版本不讀資料；純 metadata 不查出勤；背景僅載入台北當日授權出勤加本人最近6筆。
+- [x] Supabase Realtime只作無個資的scope／版本私有通知，按員工／部門／HR及Admin範圍分流；通知後由Netlify重新授權讀取，不直接推送原始出勤row，不讓所有130個頁面重載全公司資料。006 migration 與 restrictive topic policy 已撰寫，尚未套用正式資料庫。
+- [x] 前景每5分鐘完整核對，切回頁面、重新連線或網路恢復立即補同步；背景頁不輪詢。通知斷線顯示最後成功同步時間，舊帳號請求不套入新帳號，降權或換部門時清除舊範圍資料。核對使用版本比較與增量 patch，不強制重下完整 snapshot。
+- [ ] 006 migration無破壞地套用遠端、驗證private channel及伺服器權限；以mock與唯讀／回滾測試確認本人回覆、資料分流、斷線補同步和TXT區間不漏資料。保存checkpoint後再說明線上是否已發布；240 credits以下僅為目標，需要完整帳期觀測。
+
+> 2026-12-04 本機驗證：`node --test tests/*.test.mjs` 25 項通過，`pnpm run build`、Netlify function `node --check`、`git diff --check` 通過；首頁與 `/manus-routes.json` HTTP 200。006 共40條頂層陳述通過 PostgreSQL grammar 靜態解析，但未連線或執行資料庫。未新增或修改正式員工、密碼、IP、部門、公告或出勤資料。Supabase SQL editor 目前要求登入並出現 hCaptcha；006 尚未執行，GitHub main push／Netlify production 發布亦未進行。240 credits 仍需正式上線後完整帳期觀測。

@@ -1,5 +1,6 @@
 import { supabase } from './supabase'
 import type { Announcement, AttendanceRecord, AttendanceType, DemoData, NetworkCheckResult, NetworkMode } from './types'
+import type { HistoryQuery, HistoryReply, SyncCursor, SyncReply } from './cloudSync'
 
 export type EmployeeWrite = {
   employeeNo: string
@@ -41,9 +42,14 @@ export async function cloudRequest<T>(body?: Record<string, unknown>, expectedUs
 
 export async function loadCloudData(): Promise<DemoData> {
   const snapshot = await cloudRequest<DemoData>()
-  return { ...snapshot, announcement: snapshot.announcement ?? { format: 'text', items: [], version: 0, updatedAt: null, available: false } }
+  if (!snapshot.employees || !snapshot.departments || !snapshot.records || !snapshot.network) throw new Error('雲端資料尚未完成同步，請重新登入。')
+  return { employees: snapshot.employees, departments: snapshot.departments, records: snapshot.records, network: snapshot.network, announcement: snapshot.announcement ?? { format: 'text', items: [], version: 0, updatedAt: null, available: false } }
 }
-export const punchCloud = (type: AttendanceType, expectedUserId?: string) => cloudRequest<{ ok: true; recordId: string }>({ action: 'punch', type }, expectedUserId)
+export const readCloudSync = (cursor: SyncCursor | null, force = false, expectedUserId?: string) =>
+  cloudRequest<SyncReply>({ action: 'sync.read', cursor, force }, expectedUserId)
+export const queryHistoryCloud = (query: HistoryQuery, expectedUserId?: string) =>
+  cloudRequest<HistoryReply>({ action: 'history.query', ...query }, expectedUserId)
+export const punchCloud = (type: AttendanceType, expectedUserId?: string) => cloudRequest<{ ok: true; recordId: string; record?: AttendanceRecord; warning?: string }>({ action: 'punch', type }, expectedUserId)
 
 export const addEmployeeCloud = (employee: EmployeeWrite) => cloudRequest<{ ok: true; id: string }>({ action: 'employee.create', employee })
 export const updateEmployeeCloud = (id: string, patch: EmployeePatch) => cloudRequest<{ ok: true }>({ action: 'employee.update', id, patch })
